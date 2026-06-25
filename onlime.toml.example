@@ -61,18 +61,12 @@ max_visits = 40            # 다이제스트당 최대 열람 항목 (vault 폭�
 # 키는 Keychain에 저장: security add-generic-password -s onlime -a tiro-api-key -w '<KEY>' -U
 enabled = true
 interval_minutes = 20
-lookback_days = 7          # 매 주기마다 최근 N일 노트 조회 (엔진이 중복 제거)
+lookback_days = 365        # 전체 이력 backfill (엔진이 중복 제거; >150건이면 pagination 필요)
 # api_base = "https://api.tiro.ooo/v1/external"
 
 [web]
 enabled = true
 summary_model = "claude"
-
-[stt]
-model = "large-v3-turbo"
-compute_type = "int8"
-device = "cpu"
-language = "ko"
 
 [llm]
 providers = ["claude", "ollama"]

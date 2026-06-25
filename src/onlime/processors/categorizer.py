@@ -20,8 +20,8 @@ _SOURCE_DEFAULTS: dict[str, str] = {
     SourceType.TIRO: "1.INPUT/Meeting",
     SourceType.WEB: "1.INPUT/Article",
     SourceType.YOUTUBE: "1.INPUT/Media",
-    SourceType.VOICE: "1.INPUT/Recording",
-    SourceType.GDRIVE: "1.INPUT/Recording",
+    SourceType.VOICE: "1.INPUT/Recording",  # legacy events only; pipeline removed
+    SourceType.GDRIVE: "1.INPUT/Media",  # gdrive now carries photos only
     SourceType.MANUAL: "1.INPUT/Inbox",
 }
 
@@ -62,6 +62,14 @@ def categorize(event: RawEvent) -> str:
             folder = routes[tag_lower]
             logger.info("categorizer.hashtag_match", tag=tag_lower, folder=folder)
             return folder
+
+    # 1.5 Tiro conversations: split call vs meeting by title prefix.
+    # (Tiro sourceType does not distinguish 통화/회의 — only the title does.)
+    if event.content_type == ContentType.CONVERSATION:
+        title = (event.metadata.get("title") or "").strip()
+        folder = "1.INPUT/Recording" if title.startswith("통화") else "1.INPUT/Meeting"
+        logger.info("categorizer.tiro", title=title[:20], folder=folder)
+        return folder
 
     # 2. Content-type default
     if event.content_type in _CONTENT_DEFAULTS:

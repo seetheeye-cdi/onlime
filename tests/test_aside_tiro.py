@@ -136,13 +136,19 @@ def test_tiro_build_event_shape():
 
     assert event["id"] == "tiro:abc123"
     assert event["source"] == SourceType.TIRO.value
-    assert event["content_type"] == ContentType.MESSAGE.value
-    assert event["timestamp"] == "2026-06-25T01:30:00+00:00"   # Z normalized
-    assert event["raw_content"].startswith("주간 회의")   # clean title, no "#"
-    assert "최동인, 김단영" in event["raw_content"]
+    assert event["content_type"] == ContentType.CONVERSATION.value
+    assert event["timestamp"] == "2026-06-25T10:30:00+09:00"   # UTC → KST
+    # Title is metadata-only (not in body) so it can't leak into the filename.
+    assert event["raw_content"].startswith("참석자: 최동인, 김단영")
+    assert "주간 회의" not in event["raw_content"]
     assert "전문 내용" in event["raw_content"]
+    assert "요약 내용" in event["raw_content"]
+    assert event["metadata"]["title"] == "주간 회의"
     assert event["metadata"]["participants"] == ["최동인", "김단영"]
+    assert event["metadata"]["transcript"] == "전문 내용"
     assert event["metadata"]["web_url"] == "https://tiro.ooo/n/abc123"
+    assert event["metadata"]["duration_minutes"] == 60
+    assert len(event["metadata"]["content_hash"]) == 12
     # The event must be reconstructible by the engine's parser.
     datetime.fromisoformat(event["timestamp"])
 
@@ -150,3 +156,28 @@ def test_tiro_build_event_shape():
 def test_tiro_assemble_empty_returns_blank():
     transcript, summary = tiro._assemble_note({"guid": "g"}, [])
     assert transcript == "" and summary == ""
+
+
+def test_categorize_tiro_call_vs_meeting():
+    """Tiro conversations route by title prefix: 통화 → Recording, else Meeting."""
+    from datetime import datetime
+
+    from onlime.models import RawEvent
+    from onlime.processors.categorizer import categorize
+
+    def ev(title):
+        return RawEvent(
+            id="tiro:x", source=SourceType.TIRO,
+            content_type=ContentType.CONVERSATION, raw_content="...",
+            timestamp=datetime.now(), metadata={"title": title},
+        )
+
+    assert categorize(ev("통화 박도현 도도개발자")) == "1.INPUT/Recording"
+    assert categorize(ev("스타트업 투자 유치 전략 회의")) == "1.INPUT/Meeting"
+    assert categorize(ev("")) == "1.INPUT/Meeting"  # untitled → meeting default
+
+
+def test_tiro_kst_conversion():
+    """Tiro createdAt (UTC) is converted to KST so daily-note buckets align."""
+    assert tiro._to_kst_iso("2026-06-25T20:00:00Z") == "2026-06-26T05:00:00+09:00"
+    assert tiro._to_kst_iso("2026-06-25T01:30:00+00:00").endswith("+09:00")

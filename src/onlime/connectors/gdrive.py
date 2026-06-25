@@ -20,9 +20,9 @@ from onlime.models import ContentType, SourceType
 
 logger = structlog.get_logger()
 
-_AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac", ".wma"}
+# Audio is no longer watched here — all recordings/calls flow through Tiro.
+# This connector handles photos only.
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".webp"}
-_MEDIA_EXTENSIONS = _AUDIO_EXTENSIONS | _IMAGE_EXTENSIONS
 
 
 class _FileHandler(FileSystemEventHandler):
@@ -47,7 +47,7 @@ class _FileHandler(FileSystemEventHandler):
                 return
 
         # Only process media files (audio + image)
-        if path.suffix.lower() not in _MEDIA_EXTENSIONS:
+        if path.suffix.lower() not in _IMAGE_EXTENSIONS:
             return
 
         # Schedule async processing on the event loop
@@ -72,13 +72,8 @@ def _build_event(path: Path) -> dict[str, Any]:
     file_mtime = datetime.fromtimestamp(stat.st_mtime)
     stable_id = f"gdrive:{path.name}"
 
-    is_image = path.suffix.lower() in _IMAGE_EXTENSIONS
-    if is_image:
-        content_type = ContentType.PHOTO.value
-        raw_content = f"[사진] {path.name}"
-    else:
-        content_type = ContentType.VOICE.value
-        raw_content = f"[음성 파일] {path.name}"
+    content_type = ContentType.PHOTO.value
+    raw_content = f"[사진] {path.name}"
 
     return {
         "id": stable_id,
@@ -129,7 +124,7 @@ class GDriveRescanTask:
             for path in resolved.rglob("*"):
                 if path.is_dir():
                     continue
-                if path.suffix.lower() not in _MEDIA_EXTENSIONS:
+                if path.suffix.lower() not in _IMAGE_EXTENSIONS:
                     continue
                 skip = False
                 for pattern in settings.gdrive.ignore_patterns:
@@ -214,7 +209,7 @@ class GDriveConnector(BaseConnector):
             for path in resolved.rglob("*"):
                 if path.is_dir():
                     continue
-                if path.suffix.lower() not in _MEDIA_EXTENSIONS:
+                if path.suffix.lower() not in _IMAGE_EXTENSIONS:
                     continue
                 # Skip ignored patterns
                 skip = False

@@ -15,8 +15,10 @@ TIRO_API_KEY env var. If no key is present the task skips gracefully.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import structlog
@@ -29,6 +31,23 @@ from onlime.security.secrets import get_secret_or_env
 logger = structlog.get_logger()
 
 _MAX_PARAGRAPH_PAGES = 50  # safety cap on pagination per note
+_KST = ZoneInfo("Asia/Seoul")
+
+
+def _to_kst_iso(created: Any) -> str:
+    """Normalize a Tiro createdAt (UTC ISO) to a KST-aware ISO string.
+
+    Tiro returns UTC; daily-note bucketing + filename date prefix use the
+    local day, so convert to Asia/Seoul to avoid off-by-one-day buckets.
+    """
+    if isinstance(created, str) and created:
+        try:
+            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except ValueError:
+            dt = datetime.now(_KST)
+    else:
+        dt = datetime.now(_KST)
+    return dt.astimezone(_KST).isoformat()
 
 
 def _participant_names(meta: dict[str, Any]) -> list[str]:
@@ -77,38 +96,48 @@ def _assemble_note(meta: dict[str, Any], paragraphs: list[dict]) -> tuple[str, s
 
 
 def _build_event(meta: dict[str, Any], transcript: str, summary: str) -> dict[str, Any]:
-    guid = meta.get("guid") or meta.get("id")
-    title = (meta.get("title") or "").strip() or "Tiro 대화"
-    created = meta.get("createdAt") or datetime.now(timezone.utc).isoformat()
-    # Normalize trailing Z to +00:00 for fromisoformat compatibility downstream.
-    ts = created.replace("Z", "+00:00") if isinstance(created, str) else created
-
+    guid = meta.get("guid") or meta.get("id") or ""
+    title = (meta.get("title") or "").strip() or f"Tiro 대화 {guid[:6]}"
+    ts = _to_kst_iso(meta.get("createdAt"))
     names = _participant_names(meta)
-    # First line becomes the note title (engine._make_title uses it), so keep it
-    # a clean plain-text title — no leading "#" or it leaks into the filename.
-    body_parts = [title]
+
+    # raw_content feeds the summarizer only; the note body is rendered from
+    # tiro.md.j2 using metadata. Keep it content-only (NO leading title line —
+    # that would leak into _make_title and the filename, causing duplicates).
+    parts: list[str] = []
     if names:
-        body_parts.append(f"참석자: {', '.join(names)}")
+        parts.append("참석자: " + ", ".join(names))
     if summary:
-        body_parts.append("\n## Tiro 요약\n" + summary)
+        parts.append("## Tiro 요약\n" + summary)
     if transcript:
-        body_parts.append("\n## 대화 전문\n" + transcript)
-    raw_content = "\n".join(body_parts)
+        parts.append("## 대화 전문\n" + transcript)
+    raw_content = "\n\n".join(parts) or title
+
+    dur = meta.get("recordingDurationSeconds")
+    # content_hash lets the engine detect re-transcribed/edited Tiro notes
+    # (same guid, changed content) so vault notes can be refreshed later.
+    digest = hashlib.sha1(
+        (title + transcript + summary).encode("utf-8")
+    ).hexdigest()[:12]
 
     return {
         "id": f"tiro:{guid}",
         "source": SourceType.TIRO.value,
-        "content_type": ContentType.MESSAGE.value,
+        "content_type": ContentType.CONVERSATION.value,
         "raw_content": raw_content,
         "timestamp": ts,
         "metadata": {
             "tiro_guid": guid,
             "title": title,
             "participants": names,
+            "transcript": transcript,
+            "tiro_summary": summary,
             "web_url": meta.get("webUrl"),
             "source_type": meta.get("sourceType"),
-            "duration_seconds": meta.get("recordingDurationSeconds"),
-            "tiro_summary": summary,
+            "duration_seconds": dur,
+            "duration_minutes": round(dur / 60) if dur else None,
+            "updated_at": meta.get("updatedAt"),
+            "content_hash": digest,
         },
     }
 

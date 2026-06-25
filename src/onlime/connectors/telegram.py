@@ -372,50 +372,20 @@ class TelegramConnector(BaseConnector):
             logger.exception("telegram.group_save_failed", group=chat.id)
 
     async def _handle_voice(self, update: Update, context: Any) -> None:
-        """Handle voice messages → download file → emit as VOICE event."""
+        """음성 메모는 더 이상 로컬 STT로 처리하지 않는다 — Tiro로 안내.
+
+        모든 녹음·통화는 Tiro가 녹음·전사하고 Onlime이 Tiro에서 수집한다.
+        """
         if not update.effective_user or not update.message:
             return
         if not _is_authorized(update.effective_user.id):
-            logger.warning(
-                "telegram.unauthorized_voice",
-                user=update.effective_user.id,
-                chat_id=update.message.chat_id,
-            )
             await _reply_unauthorized(update)
             return
-
-        voice = update.message.voice or update.message.audio
-        if not voice:
-            return
-
-        # Download the voice file
-        file = await context.bot.get_file(voice.file_id)
-        import tempfile
-        from pathlib import Path
-
-        tmp_dir = Path(tempfile.gettempdir()) / "onlime_voice"
-        tmp_dir.mkdir(exist_ok=True)
-        file_ext = ".ogg" if update.message.voice else ".mp3"
-        local_path = tmp_dir / f"{voice.file_unique_id}{file_ext}"
-        await file.download_to_drive(str(local_path))
-
-        event = _build_raw_event(
-            text=f"[음성 메모] {voice.duration}초",
-            content_type=ContentType.VOICE,
-            user_id=update.effective_user.id,
-            username=update.effective_user.username,
-            file_path=str(local_path),
+        await update.message.reply_text(
+            "🎙️ 음성·통화 녹음은 이제 Tiro 앱으로 녹음하시면 자동 전사되어 "
+            "Obsidian에 차곡차곡 쌓입니다."
         )
-
-        event_dict = _event_to_dict(event)
-        event_dict["_telegram_chat_id"] = update.message.chat_id
-        event_dict["_telegram_message_id"] = update.message.message_id
-
-        if self._queue:
-            await self.emit(event_dict, self._queue)
-
-        await update.message.reply_text("음성 메모 접수했습니다. 처리 중... (STT는 다음 단계)")
-        logger.info("telegram.voice_received", user=update.effective_user.id, duration=voice.duration)
+        logger.info("telegram.voice_redirected_to_tiro", user=update.effective_user.id)
 
 
 def _event_to_dict(event: RawEvent) -> dict[str, Any]:

@@ -31,6 +31,7 @@ class ContentType(str, Enum):
     ARTICLE = "article"
     VIDEO = "video"
     PHOTO = "photo"
+    CONVERSATION = "conversation"  # Tiro recordings/calls/meetings (transcribed)
 
 
 @dataclass

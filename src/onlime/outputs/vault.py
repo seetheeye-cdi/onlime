@@ -103,7 +103,7 @@ def write_note(
     note_path = vault_root.expanduser() / category_dir / filename
 
     # Separate body-only fields (too long for YAML frontmatter)
-    _BODY_ONLY_KEYS = {"transcript", "description"}
+    _BODY_ONLY_KEYS = {"transcript", "description", "tiro_summary"}
     body_fields: dict = {}
     fm_extra = dict(extra_frontmatter) if extra_frontmatter else {}
     for key in _BODY_ONLY_KEYS:

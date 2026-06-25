@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import unicodedata
 from datetime import datetime
 from typing import Any
 
@@ -28,9 +27,6 @@ from onlime.state.store import StateStore
 
 logger = structlog.get_logger()
 
-# Samsung call recording: "통화 박도현 도도개발자_260403_224814.m4a"
-_SAMSUNG_CALL_RE = re.compile(r"^통화\s+(.+?)_(\d{6})_(\d{6})\.m4a$")
-
 
 def _dict_to_raw_event(data: dict[str, Any]) -> RawEvent:
     """Reconstruct a RawEvent from a queue dict."""
@@ -44,32 +40,6 @@ def _dict_to_raw_event(data: dict[str, Any]) -> RawEvent:
     )
 
 
-def _parse_recording_filename(filename: str) -> dict[str, Any]:
-    """Parse Samsung recording filenames to extract contact, time, and type.
-
-    Examples:
-        "통화 박도현 도도개발자_260403_224814.m4a"
-          → {"contact": "박도현 도도개발자", "recorded_at": datetime(2026,4,3,22,48,14), "type": "call"}
-        "소프트파워로 경제 확장.m4a"
-          → {"contact": None, "recorded_at": None, "type": "voice_memo"}
-    """
-    # macOS APFS uses NFD for filenames; normalize to NFC for regex matching
-    filename = unicodedata.normalize("NFC", filename)
-    m = _SAMSUNG_CALL_RE.match(filename)
-    if m:
-        contact = m.group(1).strip()
-        date_str, time_str = m.group(2), m.group(3)
-        try:
-            year = 2000 + int(date_str[:2])
-            month, day = int(date_str[2:4]), int(date_str[4:6])
-            hour, minute, sec = int(time_str[:2]), int(time_str[2:4]), int(time_str[4:6])
-            recorded_at = datetime(year, month, day, hour, minute, sec)
-        except (ValueError, OverflowError):
-            recorded_at = None
-        return {"contact": contact, "recorded_at": recorded_at, "type": "call"}
-    return {"contact": None, "recorded_at": None, "type": "voice_memo"}
-
-
 def _make_title(raw: RawEvent) -> str:
     """Generate a title from content."""
     text = raw.raw_content.strip()
@@ -79,9 +49,6 @@ def _make_title(raw: RawEvent) -> str:
         url = url_match.group(0) if url_match else ""
         non_url = re.sub(r"https?://\S+", "", text).strip()
         return non_url[:60] if non_url else url[:60]
-    # For voice, use metadata hint
-    if raw.content_type == ContentType.VOICE:
-        return text[:60]
     # General: first line or first 60 chars
     first_line = text.split("\n", 1)[0]
     return first_line[:60]
@@ -202,39 +169,6 @@ class Engine:
     # ------------------------------------------------------------------
     # Content-type enrichment helpers
     # ------------------------------------------------------------------
-
-    async def _enrich_voice(
-        self, raw: RawEvent, extra_fm: dict[str, Any], event_id: str,
-    ) -> tuple[str, str | None, dict[str, Any]]:
-        """STT + filename parsing for voice content.
-
-        Returns (full_text, template_name, recording_info).
-        """
-        file_name = raw.metadata.get("file_name", "")
-        recording_info = _parse_recording_filename(file_name)
-        if recording_info["recorded_at"]:
-            raw.timestamp = recording_info["recorded_at"]
-
-        full_text = raw.raw_content
-        template_name: str | None = None
-
-        audio_path = raw.metadata.get("file_path")
-        if audio_path:
-            try:
-                from onlime.processors.stt import transcribe
-                full_text = await transcribe(audio_path)
-                logger.info("engine.stt_done", event_id=event_id, chars=len(full_text))
-                template_name = "recording.md.j2"
-                extra_fm["transcript"] = full_text
-                extra_fm["file_name"] = file_name
-                size_bytes = raw.metadata.get("file_size")
-                if size_bytes:
-                    extra_fm["file_size_mb"] = round(size_bytes / (1024 * 1024), 2)
-                extra_fm["recorded_at"] = raw.timestamp.isoformat()
-            except Exception:
-                logger.exception("engine.stt_failed", event_id=event_id)
-
-        return full_text, template_name, recording_info
 
     async def _enrich_photo(
         self, raw: RawEvent, extra_fm: dict[str, Any], event_id: str,
@@ -463,15 +397,9 @@ class Engine:
             full_text = raw.raw_content
             extra_fm: dict[str, Any] = {}
             template_name: str | None = None
-            recording_info: dict[str, Any] = {}
 
             # 2. Content-type enrichment
-            if raw.content_type == ContentType.VOICE:
-                await progress.update("🎤 음성 변환 중...")
-                full_text, template_name, recording_info = await self._enrich_voice(
-                    raw, extra_fm, event_id,
-                )
-            elif raw.content_type == ContentType.PHOTO:
+            if raw.content_type == ContentType.PHOTO:
                 await progress.update("📷 사진 분석 중...")
                 full_text, template_name = await self._enrich_photo(
                     raw, extra_fm, event_id,
@@ -481,6 +409,14 @@ class Engine:
                 full_text, template_name = await self._enrich_web(
                     raw, extra_fm, event_id,
                 )
+            elif raw.content_type == ContentType.CONVERSATION:
+                # Tiro already provides transcript + summary; no enrichment.
+                await progress.update("🗣️ 대화 정리 중...")
+                template_name = "tiro.md.j2"
+                for _k in ("transcript", "tiro_summary", "web_url",
+                           "duration_minutes", "content_hash"):
+                    if raw.metadata.get(_k) is not None:
+                        extra_fm[_k] = raw.metadata[_k]
 
             # 3. Summarize (skip for PHOTO — Vision result serves as summary)
             await progress.update("✍️ 요약 생성 중...")
@@ -490,31 +426,23 @@ class Engine:
                 prompt_type = "general"
                 if raw.source in (SourceType.KAKAO, SourceType.SLACK):
                     prompt_type = "chat"
-                elif raw.source == SourceType.TIRO:
+                elif raw.content_type == ContentType.CONVERSATION:
                     prompt_type = "voice_memo"  # meeting/conversation transcript
                 elif raw.content_type in (ContentType.LINK, ContentType.ARTICLE, ContentType.VIDEO):
                     prompt_type = "article"
-                elif raw.content_type == ContentType.VOICE:
-                    prompt_type = "voice_memo"
                 summary = await summarize(full_text, prompt_type)
 
             if summary:
                 summary = resolve_wikilinks(summary, self._name_index)
 
-            # 3a. Extract action items (voice, chat messages)
-            # meeting_event is detected later (calendar overlap for voice); init
-            # here so the action-items block can reference it safely.
-            meeting_event: dict[str, Any] | None = None
+            # 3a. Extract action items (conversations, chat messages)
             action_items: list[dict] = []
-            if raw.content_type in (ContentType.VOICE, ContentType.MESSAGE) or \
+            if raw.content_type in (ContentType.CONVERSATION, ContentType.MESSAGE) or \
                raw.source in (SourceType.KAKAO, SourceType.SLACK):
                 try:
                     meeting_ctx = None
-                    if meeting_event:
-                        meeting_ctx = {
-                            "attendees": meeting_event.get("attendees", []),
-                            "project": meeting_event.get("project"),
-                        }
+                    if raw.content_type == ContentType.CONVERSATION and raw.metadata.get("participants"):
+                        meeting_ctx = {"attendees": raw.metadata["participants"]}
                     action_items = await extract_action_items(
                         full_text,
                         meeting_context=meeting_ctx,
@@ -545,49 +473,21 @@ class Engine:
             hashtags.extend(raw.metadata.get("hashtags", []))
             people: list[str] = []
 
-            # Calendar matching for voice recordings
-            if raw.content_type == ContentType.VOICE and recording_info.get("recorded_at"):
-                try:
-                    from onlime.connectors.gcal import find_overlapping_event
-                    meeting_event = await find_overlapping_event(raw.timestamp)
-                except Exception:
-                    logger.warning("engine.gcal_lookup_failed", event_id=event_id)
-
             if raw.content_type == ContentType.PHOTO:
                 title = f"{extra_fm.get('vision_title', '사진')}-사진"
                 logger.info("engine.photo_title", event_id=event_id, title=title)
-            elif raw.content_type == ContentType.VOICE and full_text and full_text != raw.raw_content:
-                contact = recording_info.get("contact")
-                rec_type = recording_info.get("type", "voice_memo")
-                if contact:
-                    resolved_contact = self._people_resolver.resolve(contact) or contact
-                    people.append(resolved_contact)
-
-                if meeting_event:
-                    # Meeting recording: use calendar event info
-                    extra_fm["meeting_title"] = meeting_event["summary"]
-                    if meeting_event.get("attendees"):
-                        raw_attendees = meeting_event["attendees"]
-                        for att in raw_attendees:
-                            resolved_att = self._people_resolver.resolve(att)
-                            if resolved_att and resolved_att not in people:
-                                people.append(resolved_att)
-                        extra_fm["attendees"] = [
-                            self._people_resolver.resolve(a) or a for a in raw_attendees
-                        ]
-                    if meeting_event.get("project"):
-                        extra_fm["project"] = meeting_event["project"]
-                    recording_info["type"] = "meeting"
-                    date_prefix = raw.timestamp.strftime("%Y-%m-%d")
-                    title = f"{date_prefix} {meeting_event['summary']}-음성-미팅"
-                    logger.info("engine.meeting_matched", event_id=event_id, title=title)
-                else:
-                    generated = await generate_title(full_text)
-                    topic = generated or _make_title(raw)
-                    type_suffix = "통화" if rec_type == "call" else "메모"
-                    date_prefix = raw.timestamp.strftime("%Y-%m-%d")
-                    title = f"{date_prefix} {topic}-음성-{type_suffix}"
-                    logger.info("engine.title_generated", event_id=event_id, title=title)
+            elif raw.content_type == ContentType.CONVERSATION:
+                # Tiro: 'YYYY-MM-DD {제목}' (날짜 프리픽스로 충돌 방지 + 시간순 정렬),
+                # 참석자 → People 해석 → People CRM 연결.
+                topic = (raw.metadata.get("title") or "").strip() or _make_title(raw)
+                title = f"{raw.timestamp.strftime('%Y-%m-%d')} {topic}"
+                for name in raw.metadata.get("participants", []):
+                    resolved = self._people_resolver.resolve(name) or name
+                    if resolved and resolved not in people:
+                        people.append(resolved)
+                if people:
+                    extra_fm["attendees"] = people
+                logger.info("engine.tiro_title", event_id=event_id, title=title)
 
             if keywords:
                 from onlime.processors.keywords import to_wikilinks
@@ -624,22 +524,20 @@ class Engine:
             processed.vault_path = str(note_path)
 
             # 6a. Append to daily note
-            if raw.content_type == ContentType.VOICE:
+            if raw.content_type == ContentType.CONVERSATION:
                 try:
                     time_str = raw.timestamp.strftime("%H:%M")
-                    rec_type = recording_info.get("type", "voice_memo")
-                    if rec_type == "meeting":
-                        emoji = "📅"
-                    elif rec_type == "call":
-                        emoji = "📞"
-                    else:
-                        emoji = "🎙️"
+                    title_meta = (raw.metadata.get("title") or "").strip()
+                    emoji = "📞" if title_meta.startswith("통화") else "🎙️"
                     note_link = f"[[{note_path.stem}]]"
-                    first_sentence = summary.split("\n", 1)[0][:80] if summary else ""
+                    # Skip markdown headers ('## 요약') when picking a preview line.
+                    first_sentence = ""
+                    for _ln in (summary or "").split("\n"):
+                        _ln = _ln.strip()
+                        if _ln and not _ln.startswith("#"):
+                            first_sentence = _ln[:80]
+                            break
                     entry = f"- {time_str} {emoji} {note_link} — {first_sentence}"
-                    # Append project wikilink if meeting has a project
-                    if rec_type == "meeting" and extra_fm.get("project"):
-                        entry += f" [[{extra_fm['project']}]]"
                     append_to_daily_note(vault_root, raw.timestamp, entry, note_link)
                 except Exception:
                     logger.warning("engine.daily_note_failed", event_id=event_id)

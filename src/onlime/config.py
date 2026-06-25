@@ -124,8 +124,13 @@ class TiroSettings(BaseModel):
     api_base: str = "https://api.tiro.ooo/v1/external"
     api_key_account: str = "tiro-api-key"  # macOS Keychain account (service=onlime)
     interval_minutes: int = 20
-    lookback_days: int = 7  # how far back to list notes each cycle (engine dedups)
-    max_notes_per_cycle: int = 25
+    # Tiro is the single hub for all recordings → list a wide window so the
+    # full history accumulates in the vault. The engine dedups, so re-listing
+    # already-ingested notes is cheap (one API call, no paragraph fetches).
+    # NOTE: list_notes has no pagination yet (size cap ~200); add cursor-based
+    # pagination before the Tiro workspace exceeds ~150 notes.
+    lookback_days: int = 365
+    max_notes_per_cycle: int = 150
     request_timeout_seconds: float = 30.0
 
 
@@ -137,15 +142,6 @@ class WebSettings(BaseModel):
     youtube_prefer_transcript: bool = True
     firecrawl_timeout: float = 45.0
     firecrawl_wait_ms: int = 2000
-
-
-class STTSettings(BaseModel):
-    model: str = "large-v3-turbo"
-    compute_type: str = "int8"
-    device: str = "cpu"
-    language: str = "ko"
-    beam_size: int = 5
-    initial_prompt: str = "이것은 한국어 회의 녹음입니다."
 
 
 class LLMProviderConfig(BaseModel):
@@ -243,7 +239,6 @@ class Settings(BaseModel):
     aside: AsideSettings = AsideSettings()
     tiro: TiroSettings = TiroSettings()
     web: WebSettings = WebSettings()
-    stt: STTSettings = STTSettings()
     llm: LLMSettings = LLMSettings()
     search: SearchSettings = SearchSettings()
     routing: RoutingSettings = RoutingSettings()
