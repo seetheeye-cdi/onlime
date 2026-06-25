@@ -465,6 +465,18 @@ async def _run() -> None:
             )
         )
 
+    if settings.linear.enabled:
+        from onlime.outputs.linear import LinearSyncTask
+
+        _bg_tasks.append(
+            (
+                "linear_sync",
+                "Linear sync (every {} min)".format(settings.linear.interval_minutes),
+                LinearSyncTask(interval_seconds=settings.linear.interval_minutes * 60),
+                _profile_needs_assistant_stack(runtime_profile),
+            )
+        )
+
     if settings.feature_flags.people_crm and people_crm is not None and _profile_needs_assistant_stack(runtime_profile):
         from onlime.maintenance.people_timeline_indexer import PeopleTimelineIndexerTask
 

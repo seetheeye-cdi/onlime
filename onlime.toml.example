@@ -72,6 +72,13 @@ enabled = true
 interval_minutes = 30
 # database_id 는 setup이 ~/.onlime/notion_db_id 에 자동 저장
 
+[linear]
+# 회의 액션아이템 → Linear 이슈. Personal API key 필요(linear.app → Settings → API).
+# 키: security add-generic-password -s onlime -a linear-api-key -w '<KEY>' -U
+enabled = true
+# team_key = "ENG"   # 또는 team_id. 미설정 시 graceful skip
+interval_minutes = 30
+
 [web]
 enabled = true
 summary_model = "claude"

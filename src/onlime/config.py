@@ -145,6 +145,16 @@ class NotionSettings(BaseModel):
     request_timeout_seconds: float = 30.0
 
 
+class LinearSettings(BaseModel):
+    """Turn meeting action items into Linear issues."""
+    enabled: bool = True
+    api_key_account: str = "linear-api-key"  # macOS Keychain account (service=onlime)
+    team_id: str = ""  # target Linear team id; or set team_key
+    team_key: str = ""  # e.g. "ENG" — resolved to team_id at runtime
+    interval_minutes: int = 30
+    request_timeout_seconds: float = 30.0
+
+
 class WebSettings(BaseModel):
     enabled: bool = True
     user_agent: str = "Mozilla/5.0 (Macintosh) Onlime/2.0"
@@ -250,6 +260,7 @@ class Settings(BaseModel):
     aside: AsideSettings = AsideSettings()
     tiro: TiroSettings = TiroSettings()
     notion: NotionSettings = NotionSettings()
+    linear: LinearSettings = LinearSettings()
     web: WebSettings = WebSettings()
     llm: LLMSettings = LLMSettings()
     search: SearchSettings = SearchSettings()
