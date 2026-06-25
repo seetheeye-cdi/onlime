@@ -99,6 +99,31 @@ class LinearClient:
         data = await self._gql(query, {"input": inp})
         return data["issueCreate"]["issue"]
 
+    async def team_issues(self, team_id: str) -> list[dict]:
+        """List a team's active issues as {id, identifier} (paginated)."""
+        out: list[dict] = []
+        cursor: str | None = None
+        query = (
+            "query($team:ID!,$after:String){ issues(filter:{team:{id:{eq:$team}}},"
+            " first:250, after:$after){ nodes{ id identifier }"
+            " pageInfo{ hasNextPage endCursor } } }"
+        )
+        while True:
+            data = await self._gql(query, {"team": team_id, "after": cursor})
+            conn = data["issues"]
+            out.extend(conn["nodes"])
+            if not conn["pageInfo"]["hasNextPage"]:
+                break
+            cursor = conn["pageInfo"]["endCursor"]
+        return out
+
+    async def archive_issue(self, issue_uuid: str) -> dict:
+        """Archive an issue (recoverable; frees the active-issue quota)."""
+        return await self._gql(
+            "mutation($id:String!){ issueArchive(id:$id){ success } }",
+            {"id": issue_uuid},
+        )
+
 
 # --------------------------------------------------------------------------- #
 # Background sync: task_queue action items → Linear issues
