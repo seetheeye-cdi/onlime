@@ -18,6 +18,8 @@ class SourceType(str, Enum):
     GCAL = "gcal"
     VOICE = "voice"
     MANUAL = "manual"
+    TIRO = "tiro"
+    ASIDE = "aside"
 
 
 class ContentType(str, Enum):

@@ -160,6 +160,7 @@ class GDriveConnector(BaseConnector):
     name = "gdrive"
 
     def __init__(self) -> None:
+        super().__init__()
         self._observer: Observer | None = None
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
 
@@ -167,8 +168,18 @@ class GDriveConnector(BaseConnector):
         """Not used for push-based connector."""
         return []
 
+    async def is_healthy(self) -> bool:
+        return self._observer is not None and self._observer.is_alive()
+
     async def start(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
         """Start watching configured directories + scan existing files."""
+        if self._observer is not None:
+            try:
+                await self.stop()
+            except Exception:
+                pass
+            self._observer = None
+
         settings = get_settings()
         if not settings.gdrive.watch_paths:
             logger.warning("gdrive.no_watch_paths")

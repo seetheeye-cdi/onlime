@@ -73,6 +73,7 @@ class TelegramConnector(BaseConnector):
     name = "telegram"
 
     def __init__(self) -> None:
+        super().__init__()
         self._app: Application | None = None  # type: ignore[type-arg]
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._reply_futures: dict[str, asyncio.Future[str]] = {}
@@ -126,8 +127,20 @@ class TelegramConnector(BaseConnector):
         """Not used for push-based connector."""
         return []
 
+    async def is_healthy(self) -> bool:
+        if self._app is None or self._app.updater is None:
+            return False
+        return bool(self._app.updater.running)
+
     async def start(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
         """Start the Telegram bot polling."""
+        if self._app is not None:
+            try:
+                await self.stop()
+            except Exception:
+                pass
+            self._app = None
+
         self._queue = queue
         token = get_secret_or_env("telegram-bot-token", "TELEGRAM_BOT_TOKEN")
 

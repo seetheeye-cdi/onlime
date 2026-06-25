@@ -58,6 +58,15 @@ class GCalSyncTask(BackgroundTask):
 
     name = "gcal_sync"
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._people_resolver = None
+        self._auth_notified: bool = False
+
+    def set_people_resolver(self, resolver) -> None:
+        """Inject PeopleResolver for attendee name resolution."""
+        self._people_resolver = resolver
+
     async def run_once(self) -> None:
         from pathlib import Path
 
@@ -81,7 +90,27 @@ class GCalSyncTask(BackgroundTask):
         days_forward = getattr(settings.gcal, "sync_days_forward", 1)
         today_end = today_start + timedelta(days=days_forward)
 
-        events = await get_events(today_start, today_end)
+        try:
+            events = await get_events(today_start, today_end)
+        except RuntimeError as e:
+            logger.warning("gcal_sync.auth_failed", error=str(e))
+            if not self._auth_notified:
+                self._auth_notified = True
+                logger.warning(
+                    "gcal_sync.auth_failed_once",
+                    hint="python scripts/setup_gcal.py 재실행 필요",
+                )
+            return
+
+        # Resolve attendee emails → names via PeopleResolver
+        if self._people_resolver and events:
+            for ev in events:
+                if ev.get("attendees"):
+                    ev["attendees"] = [
+                        self._people_resolver.resolve(e) or e.split("@")[0]
+                        for e in ev["attendees"]
+                    ]
+
         schedule_text = format_events_text(events)
 
         # Update daily note

@@ -26,6 +26,8 @@ from onlime.config import get_settings
 logger = structlog.get_logger()
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 # Firecrawl API key availability (cached after first check)
 _firecrawl_available: bool | None = None
@@ -44,6 +46,61 @@ def _check_firecrawl() -> bool:
         logger.warning("web.firecrawl_not_configured")
         _firecrawl_available = False
     return _firecrawl_available
+
+
+def _normalize_creator(value: object) -> str:
+    """Normalize creator metadata to a compact string."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        seen: set[str] = set()
+        items: list[str] = []
+        for item in value:
+            text = str(item).strip()
+            if not text:
+                continue
+            key = text.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(text)
+        return ", ".join(items)
+    return str(value).strip() if value else ""
+
+
+def _strip_render_artifacts(text: str) -> str:
+    """Remove ANSI/control artifacts from extracted content."""
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = re.sub(r"\[(?:200|201)~", "", cleaned)
+    cleaned = re.sub(r"\[(?:O|I)\b", "", cleaned)
+    cleaned = _CONTROL_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _is_substack_teaser(text: str, host: str) -> bool:
+    """Detect Substack preview/teaser bodies that are not the article itself."""
+    if not text:
+        return True
+    host = host.lower()
+    if not (host.endswith(".substack.com") or host.endswith(".a16z.news") or host == "substack.com"):
+        return False
+    lowered = text.lower()
+    teaser_markers = [
+        "read distraction-free on substack",
+        "read in app",
+        "start writing",
+        "thanks for reading",
+    ]
+    hits = sum(1 for marker in teaser_markers if marker in lowered)
+    return hits >= 1 and lowered[:1200].count("![") >= 2
+
+
+def _is_substack_host(host: str) -> bool:
+    host = host.lower()
+    return host.endswith(".substack.com") or host.endswith(".a16z.news") or host == "substack.com"
 
 
 def _validate_url(url: str) -> None:
@@ -259,6 +316,94 @@ def _unwrap_redirect(url: str) -> str:
     return url
 
 
+# Navigation junk patterns — common in Naver blog failed extractions
+_NAV_JUNK_PATTERNS = [
+    "클립만들기", "내 체크인", "마켓 플레이스", "PC버전으로 보기",
+    "블로그 고객센터", "My Menu 닫기", "내 동영상", "마켓 구매내역",
+]
+
+
+def _is_nav_junk(text: str) -> bool:
+    """Detect if extracted text is mostly navigation UI instead of real content."""
+    hits = sum(1 for p in _NAV_JUNK_PATTERNS if p in text)
+    return hits >= 3  # 3+ nav patterns = almost certainly junk
+
+
+def _clean_naver_blog(text: str) -> str:
+    """Extract actual blog post content from Naver blog page dump.
+
+    Naver blog extractions contain massive amounts of UI chrome.
+    The actual post content sits between '본문 기타 기능' and '저작자 명시 필수'.
+    """
+    import re
+
+    # Strategy 1: find content between known markers
+    # Start: after "본문 기타 기능" line
+    start_markers = ["본문 기타 기능", "AI-native\n"]
+    start_idx = 0
+    for marker in start_markers:
+        idx = text.find(marker)
+        if idx >= 0:
+            start_idx = idx + len(marker)
+            break
+
+    # End: before copyright / sharing UI
+    end_markers = ["저작자 명시 필수", "저작권을 침해하는", "댓글 _쓰기_", "댓글쓰기"]
+    end_idx = len(text)
+    for marker in end_markers:
+        idx = text.find(marker, start_idx)
+        if idx >= 0:
+            end_idx = min(end_idx, idx)
+
+    body = text[start_idx:end_idx].strip()
+
+    # Strategy 2: if extracted section is too short, try line-level filtering
+    if len(body) < 100:
+        # Fallback: keep lines that look like content (start with *, -, or Korean text)
+        lines = text.split("\n")
+        content_lines = []
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            # Skip obvious nav/UI lines
+            if any(p in stripped for p in _NAV_JUNK_PATTERNS):
+                continue
+            if stripped.startswith("[") and "](" in stripped and len(stripped) < 100:
+                continue  # markdown link-only lines
+            if stripped.startswith("!["):
+                continue  # images
+            content_lines.append(stripped)
+        body = "\n".join(content_lines)
+
+    # Clean up leftover artifacts
+    body = re.sub(r"\[([^\]]*)\]\(https?://[^\)]+\)", r"\1", body)  # [text](url) → text
+    body = re.sub(r"^\]\(https?://[^\)]+\)\s*$", "", body, flags=re.MULTILINE)  # stray ](url)
+    body = re.sub(r"^\[?\s*$", "", body, flags=re.MULTILINE)  # stray [ or empty
+    body = re.sub(r"^!\[.*?\]\(.*?\)\s*$", "", body, flags=re.MULTILINE)  # images
+    body = re.sub(r"^\*\s*\*\s*\*\s*$", "", body, flags=re.MULTILINE)  # horizontal rules
+    body = re.sub(r"^[#]+\s*$", "", body, flags=re.MULTILINE)  # empty headings
+    body = re.sub(r"\u200b", "", body)  # zero-width spaces
+    body = re.sub(r"\n{3,}", "\n\n", body)  # collapse whitespace
+    return body.strip()
+
+
+def _naver_blog_postview_url(url: str) -> str | None:
+    """Convert blog.naver.com/{blogId}/{logNo} → PostView iframe URL.
+
+    Naver blogs render content in an iframe; the outer page is just nav chrome.
+    The PostView URL returns the actual blog post HTML directly.
+    """
+    import re
+    m = re.match(
+        r"https?://(?:m\.)?blog\.naver\.com/([A-Za-z0-9_]+)/(\d+)",
+        url,
+    )
+    if m:
+        return f"https://blog.naver.com/PostView.naver?blogId={m.group(1)}&logNo={m.group(2)}"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Main Entry Point
 # ---------------------------------------------------------------------------
@@ -296,28 +441,89 @@ async def fetch_content(url: str) -> dict[str, str]:
             logger.warning("web.twitter_oembed_failed", url=url, error=str(exc))
         # Fall through to Firecrawl/trafilatura as last resort
 
-    # --- Firecrawl-first for ALL non-YouTube URLs ---
+    # --- Extraction strategy: Jina-first for Naver blogs, Firecrawl-first for rest ---
     result: dict[str, str] | None = None
 
     _MIN_BODY_CHARS = 200  # JS-heavy SPAs often return <100 chars of junk
 
-    if _check_firecrawl():
+    # Naver blogs: content is in an iframe; try PostView URL with multiple backends
+    _NAVER_BLOG_HOSTS = {"blog.naver.com", "m.blog.naver.com"}
+    is_naver_blog = host in _NAVER_BLOG_HOSTS
+
+    if is_naver_blog:
+        postview_url = _naver_blog_postview_url(url)
+        # Try PostView URL first (direct content, no iframe), then original
+        urls_to_try = [postview_url, url] if postview_url else [url]
+        for try_url in urls_to_try:
+            # Jina
+            try:
+                result = await _fetch_jina(try_url)
+                body = result.get("text", "").strip()
+                if body:
+                    # Clean Naver UI chrome from extraction
+                    cleaned = _clean_naver_blog(body)
+                    if len(cleaned) >= _MIN_BODY_CHARS:
+                        result["text"] = cleaned
+                        result["url"] = url
+                        logger.info("web.naver_jina_ok", url=try_url, chars=len(cleaned))
+                        break
+                result = None
+            except Exception:
+                result = None
+            # Trafilatura (often works on PostView)
+            if result is None and try_url == postview_url:
+                try:
+                    result = await _fetch_trafilatura(try_url)
+                    body = result.get("text", "").strip() if result else ""
+                    if body:
+                        cleaned = _clean_naver_blog(body)
+                        if len(cleaned) >= _MIN_BODY_CHARS:
+                            result["text"] = cleaned
+                            result["url"] = url
+                            logger.info("web.naver_trafilatura_ok", url=try_url, chars=len(cleaned))
+                            break
+                    result = None
+                except Exception:
+                    result = None
+
+    if result is None and _check_firecrawl():
         try:
             result = await _fetch_firecrawl(url)
             body = result.get("text", "").strip()
-            if not body or len(body) < _MIN_BODY_CHARS:
+            if (
+                not body
+                or len(body) < _MIN_BODY_CHARS
+                or _is_nav_junk(body)
+                or _is_substack_teaser(body, host)
+            ):
                 # Retry once with longer JS wait for slow-rendering SPAs
                 logger.info("web.firecrawl_retry", url=url, chars=len(body))
                 result = await _fetch_firecrawl(url, wait_ms=8000)
                 body = result.get("text", "").strip()
-                if not body or len(body) < _MIN_BODY_CHARS:
+                if (
+                    not body
+                    or len(body) < _MIN_BODY_CHARS
+                    or _is_nav_junk(body)
+                    or _is_substack_teaser(body, host)
+                ):
                     logger.warning("web.firecrawl_too_short", url=url, chars=len(body))
                     result = None
         except Exception as exc:
             logger.warning("web.firecrawl_failed", url=url, error=str(exc))
 
-    # --- Jina Reader fallback (free, good JS rendering) ---
-    if result is None:
+    # --- Trafilatura-first for Substack/newsletter pages after Firecrawl teaser ---
+    if result is None and _is_substack_host(host):
+        try:
+            result = await _fetch_trafilatura(url)
+            body = result.get("text", "").strip() if result else ""
+            if not body or len(body) < _MIN_BODY_CHARS:
+                logger.warning("web.trafilatura_too_short", url=url, chars=len(body))
+                result = None
+        except Exception:
+            logger.warning("web.trafilatura_failed", url=url)
+
+    # --- Jina Reader fallback (skip if already tried for Naver blogs) ---
+    if result is None and not is_naver_blog:
         try:
             result = await _fetch_jina(url)
             body = result.get("text", "").strip()
@@ -328,7 +534,7 @@ async def fetch_content(url: str) -> dict[str, str]:
             logger.warning("web.jina_failed", url=url, error=str(exc))
 
     # --- Trafilatura fallback ---
-    if result is None:
+    if result is None and not _is_substack_host(host):
         try:
             result = await _fetch_trafilatura(url)
             if not result.get("text", "").strip():
@@ -718,7 +924,7 @@ def _clean_markdown(text: str) -> str:
 
     # --- Phase 4: Final whitespace normalization ---
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
+    return _strip_render_artifacts(text)
 
 
 # ---------------------------------------------------------------------------
@@ -905,15 +1111,14 @@ async def _fetch_firecrawl(url: str, *, wait_ms: int | None = None) -> dict[str,
             title = candidate
 
     # --- Author/creator ---
-    creator = (
+    creator = _normalize_creator(
         metadata.get("author")
         or metadata.get("ogAuthor")
         or metadata.get("twitterCreator")
-        or ""
     )
 
     # --- Description ---
-    description = (
+    description = _strip_render_artifacts(
         metadata.get("description")
         or metadata.get("ogDescription")
         or ""
@@ -982,7 +1187,7 @@ async def _fetch_jina(url: str) -> dict[str, str]:
     jina_data = data.get("data", {})
     markdown = _clean_markdown(jina_data.get("content", ""))
     title = jina_data.get("title", "") or url
-    description = jina_data.get("description", "")
+    description = _strip_render_artifacts(jina_data.get("description", ""))
 
     source_type = _source_type_for_host(host)
 
@@ -1035,6 +1240,7 @@ async def _fetch_trafilatura(url: str) -> dict[str, str]:
         include_tables=True,
         output_format="txt",
     ) or ""
+    text = _strip_render_artifacts(text)
 
     # Structured metadata (title, author, date) via trafilatura
     meta = None
@@ -1045,7 +1251,7 @@ async def _fetch_trafilatura(url: str) -> dict[str, str]:
             pass
 
     title = (getattr(meta, "title", "") or "") if meta else ""
-    creator = (getattr(meta, "author", "") or "") if meta else ""
+    creator = _normalize_creator((getattr(meta, "author", "") or "") if meta else "")
     published_at = (getattr(meta, "date", "") or "") if meta else ""
 
     # Fallback title from <title> tag

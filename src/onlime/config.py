@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -104,6 +105,30 @@ class GCalSettings(BaseModel):
     token_file: str = "~/.onlime/token.json"
 
 
+class AsideSettings(BaseModel):
+    """Aside AI browser → daily digest of pages viewed + search terms."""
+    enabled: bool = True
+    history_path: str = "~/Library/Application Support/Aside/Default/History"
+    interval_minutes: int = 30
+    max_visits: int = 40  # cap meaningful visits per digest to avoid flooding
+    ignore_hosts: list[str] = Field(default_factory=lambda: [
+        "newtab", "localhost", "127.0.0.1", "accounts.google.com",
+        "platform.tiro.ooo", "seetheeye-cdi.github.io", "checkout.stripe.com",
+    ])
+    section_title: str = "## 웹 활동"
+
+
+class TiroSettings(BaseModel):
+    """Tiro meeting-notes app → conversation transcripts ingested into vault."""
+    enabled: bool = True
+    api_base: str = "https://api.tiro.ooo/v1/external"
+    api_key_account: str = "tiro-api-key"  # macOS Keychain account (service=onlime)
+    interval_minutes: int = 20
+    lookback_days: int = 7  # how far back to list notes each cycle (engine dedups)
+    max_notes_per_cycle: int = 25
+    request_timeout_seconds: float = 30.0
+
+
 class WebSettings(BaseModel):
     enabled: bool = True
     user_agent: str = "Mozilla/5.0 (Macintosh) Onlime/2.0"
@@ -170,6 +195,24 @@ class ServerSettings(BaseModel):
     port: int = 8000
 
 
+class RemoteIngestSettings(BaseModel):
+    enabled: bool = False
+    endpoint_url: str = "http://127.0.0.1:8787/ingest/events"
+    bind_host: str = "127.0.0.1"
+    port: int = 8787
+    spool_dir: str = "~/.onlime/remote-ingest-spool"
+    request_timeout_seconds: float = 10.0
+
+
+class RuntimeSettings(BaseModel):
+    profile: str = "full"
+    ingest_server_enabled: bool = False
+    ingest_host: str = "127.0.0.1"
+    ingest_port: int = 8765
+    remote_ingest_url: str = ""
+    spool_dir: str = "~/.onlime/spool"
+
+
 class NamesSettings(BaseModel):
     known_contacts: list[str] = Field(default_factory=list)
     email_to_name: dict[str, str] = Field(default_factory=dict)
@@ -197,6 +240,8 @@ class Settings(BaseModel):
     telegram_bot: TelegramBotSettings = TelegramBotSettings()
     gdrive: GDriveSettings = GDriveSettings()
     gcal: GCalSettings = GCalSettings()
+    aside: AsideSettings = AsideSettings()
+    tiro: TiroSettings = TiroSettings()
     web: WebSettings = WebSettings()
     stt: STTSettings = STTSettings()
     llm: LLMSettings = LLMSettings()
@@ -204,6 +249,8 @@ class Settings(BaseModel):
     routing: RoutingSettings = RoutingSettings()
     scheduler: SchedulerSettings = SchedulerSettings()
     server: ServerSettings = ServerSettings()
+    remote_ingest: RemoteIngestSettings = RemoteIngestSettings()
+    runtime: RuntimeSettings = RuntimeSettings()
     names: NamesSettings = NamesSettings()
     feature_flags: FeatureFlags = FeatureFlags()
 
@@ -230,5 +277,11 @@ def get_settings() -> Settings:
     config_path = _find_config_file()
     if config_path:
         data = _load_toml(config_path)
-        return Settings(**data)
-    return Settings()
+        settings = Settings(**data)
+    else:
+        settings = Settings()
+
+    runtime_profile = os.environ.get("ONLIME_RUNTIME_PROFILE", "").strip()
+    if runtime_profile:
+        settings.runtime.profile = runtime_profile
+    return settings

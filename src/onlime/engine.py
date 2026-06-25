@@ -450,6 +450,9 @@ class Engine:
             existing = await self.state.get_event(raw.id)
             if existing and existing["status"] == "pending" and existing["retry_count"] > 0:
                 logger.info("engine.retry", event_id=event_id, attempt=existing["retry_count"])
+            elif existing and existing["status"] == "failed" and existing["retry_count"] < 3:
+                logger.info("engine.retry_failed", event_id=event_id, attempt=existing["retry_count"])
+                await self.state.increment_retry(raw.id)
             else:
                 logger.info("engine.duplicate", event_id=event_id)
                 return
@@ -487,6 +490,8 @@ class Engine:
                 prompt_type = "general"
                 if raw.source in (SourceType.KAKAO, SourceType.SLACK):
                     prompt_type = "chat"
+                elif raw.source == SourceType.TIRO:
+                    prompt_type = "voice_memo"  # meeting/conversation transcript
                 elif raw.content_type in (ContentType.LINK, ContentType.ARTICLE, ContentType.VIDEO):
                     prompt_type = "article"
                 elif raw.content_type == ContentType.VOICE:
@@ -497,6 +502,9 @@ class Engine:
                 summary = resolve_wikilinks(summary, self._name_index)
 
             # 3a. Extract action items (voice, chat messages)
+            # meeting_event is detected later (calendar overlap for voice); init
+            # here so the action-items block can reference it safely.
+            meeting_event: dict[str, Any] | None = None
             action_items: list[dict] = []
             if raw.content_type in (ContentType.VOICE, ContentType.MESSAGE) or \
                raw.source in (SourceType.KAKAO, SourceType.SLACK):
@@ -538,7 +546,6 @@ class Engine:
             people: list[str] = []
 
             # Calendar matching for voice recordings
-            meeting_event: dict[str, Any] | None = None
             if raw.content_type == ContentType.VOICE and recording_info.get("recorded_at"):
                 try:
                     from onlime.connectors.gcal import find_overlapping_event

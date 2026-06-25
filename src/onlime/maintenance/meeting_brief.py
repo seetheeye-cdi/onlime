@@ -65,7 +65,14 @@ class MeetingBriefTask(BackgroundTask):
         now = datetime.now(tz)
         window_end = now + timedelta(minutes=35)
 
-        events = await get_events(now, window_end)
+        try:
+            events = await get_events(now, window_end)
+        except RuntimeError as exc:
+            logger.warning("meeting_brief.auth_failed", error=str(exc))
+            return
+        except Exception:
+            logger.exception("meeting_brief.gcal_fetch_failed")
+            return
         date_key = now.strftime("%Y-%m-%d")
 
         for event in events:

@@ -33,8 +33,10 @@ def _get_template_env() -> Environment:
     return _env
 
 
-# Obsidian/Android sync forbidden: ? " : * | < > \ and control chars
-_FORBIDDEN_RE = re.compile(r'[?":*|<>\\]')
+# Obsidian/Android sync forbidden: / ? " : * | < > \ and control chars
+# (forward slash MUST be included — it is a path separator and silently
+#  creates stray subdirectories when a title contains it.)
+_FORBIDDEN_RE = re.compile(r'[/?":*|<>\\]')
 
 
 def _sanitize_filename(title: str, max_length: int = 80) -> str:

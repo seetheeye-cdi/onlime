@@ -314,6 +314,7 @@ class SlackConnector(BaseConnector):
     name = "slack"
 
     def __init__(self) -> None:
+        super().__init__()
         self._user_cache: dict[str, str] = {}
         self._poll_task: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
@@ -322,7 +323,17 @@ class SlackConnector(BaseConnector):
     def fetch(self, **kwargs: Any) -> list:
         return []
 
+    async def is_healthy(self) -> bool:
+        return self._poll_task is not None and not self._poll_task.done()
+
     async def start(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        if self._poll_task is not None:
+            try:
+                await self.stop()
+            except Exception:
+                pass
+            self._poll_task = None
+
         token = get_secret_or_env("slack-bot-token", "SLACK_BOT_TOKEN")
         if not token:
             raise RuntimeError("Slack bot token not found in Keychain or env")

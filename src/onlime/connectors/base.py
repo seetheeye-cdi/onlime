@@ -10,6 +10,8 @@ from typing import Any
 
 import structlog
 
+from onlime.security.log_sanitize import sanitize_exc
+
 logger = structlog.get_logger()
 
 
@@ -41,6 +43,9 @@ class BaseConnector(ABC):
 
     name: str = ""
 
+    def __init__(self) -> None:
+        self._lifecycle_lock = asyncio.Lock()
+
     @abstractmethod
     def fetch(self, **kwargs: Any) -> list[ConnectorResult]:
         ...
@@ -52,6 +57,27 @@ class BaseConnector(ABC):
     async def stop(self) -> None:
         """Stop the connector gracefully. Override in subclasses."""
         pass
+
+    async def restart(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        """Atomically stop then start under the lifecycle lock."""
+        async with self._lifecycle_lock:
+            try:
+                await self.stop()
+            except Exception as exc:
+                logger.warning(
+                    "connector.stop_during_restart_failed",
+                    connector=self.name,
+                    error=sanitize_exc(exc),
+                )
+            await self.start(queue)
+
+    async def is_healthy(self) -> bool:
+        """Return True if the connector is alive and processing.
+
+        Default: assume healthy if start() didn't raise. Subclasses with
+        long-running tasks (polling loops, websockets) should override.
+        """
+        return True
 
     async def emit(self, event: dict[str, Any], queue: asyncio.Queue[dict[str, Any]]) -> None:
         """Push an event to the Engine queue."""

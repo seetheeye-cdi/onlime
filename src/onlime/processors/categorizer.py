@@ -17,6 +17,7 @@ _SOURCE_DEFAULTS: dict[str, str] = {
     SourceType.SLACK: "1.INPUT/Inbox",
     SourceType.TELEGRAM: "1.INPUT/Inbox",
     SourceType.GCAL: "1.INPUT/Meeting",
+    SourceType.TIRO: "1.INPUT/Meeting",
     SourceType.WEB: "1.INPUT/Article",
     SourceType.YOUTUBE: "1.INPUT/Media",
     SourceType.VOICE: "1.INPUT/Recording",

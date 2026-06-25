@@ -127,6 +127,24 @@ def _write_chat_file(
     messages: list[dict[str, Any]],
 ) -> Path | None:
     """Write a consolidated .md file for one chat."""
+    rendered = _render_chat_file(name, chat_id, chat_type, messages, out_dir=out_dir)
+    if rendered is None:
+        return None
+
+    filepath, content = rendered
+    filepath.write_text(content, encoding="utf-8")
+    return filepath
+
+
+def _render_chat_file(
+    name: str,
+    chat_id: int,
+    chat_type: str,
+    messages: list[dict[str, Any]],
+    *,
+    out_dir: Path | None = None,
+) -> tuple[Path, str] | None:
+    """Render consolidated chat markdown for local or remote upsert."""
     if not messages:
         return None
 
@@ -157,9 +175,9 @@ updated: "{now}"
     content += f"## 대화 ({date_range})\n"
     content += _format_messages(messages)
 
-    filepath = out_dir / f"{_sanitize_filename(name)}.md"
-    filepath.write_text(content, encoding="utf-8")
-    return filepath
+    target_dir = out_dir or Path(".")
+    filepath = target_dir / f"{_sanitize_filename(name)}.md"
+    return filepath, content
 
 
 class KakaoSync(BackgroundTask):
@@ -172,6 +190,11 @@ class KakaoSync(BackgroundTask):
         self._binary: str | None = None
         self._key: str | None = None
         self._first_run: bool = True
+        self._remote_sink: Any = None
+
+    def set_remote_sink(self, sink: Any) -> None:
+        """Inject remote sink for collector-only laptop mode."""
+        self._remote_sink = sink
 
     async def start(self, store=None) -> None:
         binary = _find_kakaocli()
@@ -227,7 +250,23 @@ class KakaoSync(BackgroundTask):
             if not messages:
                 continue
 
-            filepath = _write_chat_file(out_dir, chat_id, name, chat_type, messages)
+            if self._remote_sink:
+                rendered = _render_chat_file(name, chat_id, chat_type, messages, out_dir=out_dir)
+                if rendered is None:
+                    filepath = None
+                else:
+                    filepath, content = rendered
+                    await self._remote_sink.send(
+                        {
+                            "room": name,
+                            "chat_id": chat_id,
+                            "chat_type": chat_type,
+                            "file_name": filepath.name,
+                            "content": content,
+                        }
+                    )
+            else:
+                filepath = _write_chat_file(out_dir, chat_id, name, chat_type, messages)
             if filepath:
                 msg_total += len(messages)
                 if chat_type == "direct":
