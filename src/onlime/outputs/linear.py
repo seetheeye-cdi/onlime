@@ -75,10 +75,15 @@ class LinearClient:
     async def resolve_team_id(self, team_id: str = "", team_key: str = "") -> str | None:
         if team_id:
             return team_id
+        teams = await self.teams()
         if team_key:
-            for t in await self.teams():
+            for t in teams:
                 if t["key"].lower() == team_key.lower():
                     return t["id"]
+            return None
+        # No team configured: auto-use the only team if there's exactly one.
+        if len(teams) == 1:
+            return teams[0]["id"]
         return None
 
     async def create_issue(
@@ -161,8 +166,8 @@ class LinearSyncTask:
                 data = json.loads(row.get("result") or "{}")
             except (json.JSONDecodeError, TypeError):
                 continue
-            if not isinstance(data, dict) or data.get("linear_id"):
-                continue  # already synced
+            if not isinstance(data, dict) or data.get("linear_id") or data.get("linear_skip"):
+                continue  # already synced or intentionally skipped (old backlog)
             title, desc = build_issue(data, source_note=data.get("source_note") or row.get("input_path"))
             try:
                 issue = await client.create_issue(team_id, title, desc)
