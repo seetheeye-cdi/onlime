@@ -64,6 +64,14 @@ interval_minutes = 20
 lookback_days = 365        # 전체 이력 backfill (엔진이 중복 제거; >150건이면 pagination 필요)
 # api_base = "https://api.tiro.ooo/v1/external"
 
+[notion]
+# Tiro 회의록을 Notion 회의록 DB로 미러링. 통합 토큰 필요(notion.so/my-integrations).
+# 키: security add-generic-password -s onlime -a notion-api-key -w '<TOKEN>' -U
+# 셋업: python scripts/notion_setup.py --list  →  --parent <page_id> --sync
+enabled = true
+interval_minutes = 30
+# database_id 는 setup이 ~/.onlime/notion_db_id 에 자동 저장
+
 [web]
 enabled = true
 summary_model = "claude"

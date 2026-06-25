@@ -453,6 +453,18 @@ async def _run() -> None:
             )
         )
 
+    if settings.notion.enabled:
+        from onlime.outputs.notion import NotionSyncTask
+
+        _bg_tasks.append(
+            (
+                "notion_sync",
+                "Notion sync (every {} min)".format(settings.notion.interval_minutes),
+                NotionSyncTask(interval_seconds=settings.notion.interval_minutes * 60),
+                _profile_needs_assistant_stack(runtime_profile),
+            )
+        )
+
     if settings.feature_flags.people_crm and people_crm is not None and _profile_needs_assistant_stack(runtime_profile):
         from onlime.maintenance.people_timeline_indexer import PeopleTimelineIndexerTask
 

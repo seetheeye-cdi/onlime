@@ -134,6 +134,17 @@ class TiroSettings(BaseModel):
     request_timeout_seconds: float = 30.0
 
 
+class NotionSettings(BaseModel):
+    """Mirror Tiro conversation notes into a Notion 회의록 database."""
+    enabled: bool = True
+    api_key_account: str = "notion-api-key"  # macOS Keychain account (service=onlime)
+    database_id: str = ""  # set after DB creation; falls back to database_id_file
+    database_id_file: str = "~/.onlime/notion_db_id"
+    parent_page_id: str = ""  # parent page the integration is shared with
+    interval_minutes: int = 30
+    request_timeout_seconds: float = 30.0
+
+
 class WebSettings(BaseModel):
     enabled: bool = True
     user_agent: str = "Mozilla/5.0 (Macintosh) Onlime/2.0"
@@ -238,6 +249,7 @@ class Settings(BaseModel):
     gcal: GCalSettings = GCalSettings()
     aside: AsideSettings = AsideSettings()
     tiro: TiroSettings = TiroSettings()
+    notion: NotionSettings = NotionSettings()
     web: WebSettings = WebSettings()
     llm: LLMSettings = LLMSettings()
     search: SearchSettings = SearchSettings()
