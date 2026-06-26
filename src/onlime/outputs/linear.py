@@ -11,6 +11,7 @@ account=linear-api-key) or LINEAR_API_KEY. A target team is required.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import httpx
@@ -28,6 +29,76 @@ _API = "https://api.linear.app/graphql"
 # --------------------------------------------------------------------------- #
 # Pure builder (unit-testable)
 # --------------------------------------------------------------------------- #
+
+_JUDGE_PROMPT = """다음은 최동인의 통화/회의에서 자동 추출된 액션아이템 후보다.
+이 중 'Linear로 추적할 가치가 있는, 최동인 본인의 실제 할 일/약속'만 골라라.
+
+반드시 제외:
+- 통화 중 실시간 로지스틱스 (이동/대기/합류/위치 공유/도착/문 열기/내려가기 등)
+- 다른 사람의 발언·계획 (최동인의 일이 아닌 것)
+- 너무 사소하거나 일회성인 잡담
+
+통과 항목은 프로젝트로 분류:
+- AIP (AI당/정치/창당/연구/한성/넥스트노벨)
+- THEHACK (더해커톤/해커톤/커밋)
+- 참치 (참치상사/AX/콜센터/조용민)
+- 보로메오 (법률/AI Lawfirm)
+- 기타
+
+후보:
+{items}
+
+JSON 배열만 출력(통과한 것만, 설명 없이):
+[{{"idx": 번호, "project": "분류", "title": "다듬은 한 줄 제목"}}]
+하나도 없으면 []"""
+
+
+async def judge_action_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """LLM quality gate: keep only real trackable tasks, classified by project.
+
+    Filters out call logistics / other people's statements / trivia, so only
+    meaningful commitments by 최동인 become Linear issues.
+    """
+    import json as _json
+
+    from onlime.llm import call_llm
+
+    if not items:
+        return []
+
+    out: list[dict[str, Any]] = []
+    # Judge in batches so each response stays small + complete (avoids the
+    # token-limit truncation that breaks JSON parsing on large inputs).
+    batch = 35
+    for start in range(0, len(items), batch):
+        chunk = items[start:start + batch]
+        listed = "\n".join(
+            f"{i}. [{(it.get('source_note') or '')[:28]}] {it.get('task', '')}"
+            for i, it in enumerate(chunk)
+        )
+        try:
+            raw = await call_llm(
+                _JUDGE_PROMPT.format(items=listed), max_tokens=2000, caller="linear_judge"
+            )
+            m = re.search(r"\[.*\]", raw, re.S)  # strips ```json fences / prose
+            kept = _json.loads(m.group(0)) if m else []
+        except Exception as exc:
+            logger.warning("linear.judge_failed", error=sanitize_exc(exc))
+            continue
+        for k in kept:
+            if not isinstance(k, dict):
+                continue
+            idx = k.get("idx")
+            if not isinstance(idx, int) or not (0 <= idx < len(chunk)):
+                continue
+            src = chunk[idx]
+            out.append({
+                **src,
+                "project": k.get("project") or "기타",
+                "refined_title": (k.get("title") or src.get("task") or "").strip(),
+            })
+    return out
+
 
 def build_issue(action: dict[str, Any], source_note: str | None = None) -> tuple[str, str]:
     """Map an action-item dict → (title, markdown description)."""
@@ -124,6 +195,40 @@ class LinearClient:
             {"id": issue_uuid},
         )
 
+    _LABEL_COLORS = {
+        "AIP": "#8b5cf6", "THEHACK": "#f59e0b", "참치": "#06b6d4",
+        "보로메오": "#ef4444", "기타": "#6b7280",
+    }
+
+    async def ensure_label(self, team_id: str, name: str) -> str | None:
+        """Get or create a team label by name; returns its id."""
+        data = await self._gql(
+            "query($t:ID!){ issueLabels(filter:{team:{id:{eq:$t}}}, first:250)"
+            "{ nodes{ id name } } }", {"t": team_id})
+        for n in data["issueLabels"]["nodes"]:
+            if n["name"].lower() == name.lower():
+                return n["id"]
+        try:
+            d = await self._gql(
+                "mutation($i:IssueLabelCreateInput!){ issueLabelCreate(input:$i)"
+                "{ issueLabel{ id } } }",
+                {"i": {"name": name, "teamId": team_id,
+                       "color": self._LABEL_COLORS.get(name, "#6b7280")}})
+            return d["issueLabelCreate"]["issueLabel"]["id"]
+        except Exception:
+            return None
+
+    async def create_issue_full(
+        self, team_id: str, title: str, description: str, label_id: str | None = None
+    ) -> dict:
+        inp: dict[str, Any] = {"teamId": team_id, "title": title[:255], "description": description}
+        if label_id:
+            inp["labelIds"] = [label_id]
+        data = await self._gql(
+            "mutation($input: IssueCreateInput!){ issueCreate(input:$input)"
+            "{ issue { id identifier url } } }", {"input": inp})
+        return data["issueCreate"]["issue"]
+
 
 # --------------------------------------------------------------------------- #
 # Background sync: task_queue action items → Linear issues
@@ -177,38 +282,65 @@ class LinearSyncTask:
             logger.info("linear.skipped", reason="team not set (linear.team_id/team_key)")
             return
 
-        # Pending action items from task_queue not yet pushed to Linear.
+        # Pending action items not yet pushed to / skipped for Linear.
         cursor = await self._store.db.execute(
             "SELECT id, input_path, result FROM task_queue "
             "WHERE task_type='action_item' AND status='pending' "
-            "ORDER BY created_at DESC LIMIT 100"
+            "ORDER BY created_at DESC LIMIT 60"
         )
-        rows = await cursor.fetchall()
-        created = 0
-        for r in rows:
+        pending: list[dict[str, Any]] = []
+        for r in await cursor.fetchall():
             row = dict(r)
             try:
                 data = json.loads(row.get("result") or "{}")
             except (json.JSONDecodeError, TypeError):
                 continue
             if not isinstance(data, dict) or data.get("linear_id") or data.get("linear_skip"):
-                continue  # already synced or intentionally skipped (old backlog)
-            title, desc = build_issue(data, source_note=data.get("source_note") or row.get("input_path"))
-            try:
-                issue = await client.create_issue(team_id, title, desc)
-            except Exception as exc:
-                logger.warning("linear.create_failed", error=sanitize_exc(exc))
                 continue
-            data["linear_id"] = issue.get("identifier")
-            data["linear_url"] = issue.get("url")
+            data["_row_id"] = row["id"]
+            pending.append(data)
+        if not pending:
+            return
+
+        # Quality gate: only real, trackable tasks become issues. Everything
+        # else is marked skip so it is never re-judged or created.
+        kept = await judge_action_items(pending)
+        kept_by_row = {k["_row_id"]: k for k in kept if "_row_id" in k}
+
+        created = 0
+        label_cache: dict[str, str | None] = {}
+        for data in pending:
+            row_id = data["_row_id"]
+            picked = kept_by_row.get(row_id)
+            if picked is None:
+                data["linear_skip"] = "not_actionable"
+            else:
+                project = picked.get("project", "기타")
+                if project not in label_cache:
+                    label_cache[project] = await client.ensure_label(team_id, project)
+                title, desc = build_issue(
+                    {**data, "task": picked.get("refined_title") or data.get("task")},
+                    source_note=data.get("source_note"),
+                )
+                desc = f"**프로젝트:** {project}\n\n" + desc
+                try:
+                    issue = await client.create_issue_full(
+                        team_id, title, desc, label_cache[project]
+                    )
+                except Exception as exc:
+                    logger.warning("linear.create_failed", error=sanitize_exc(exc))
+                    continue
+                data["linear_id"] = issue.get("identifier")
+                data["linear_url"] = issue.get("url")
+                created += 1
+            data.pop("_row_id", None)
             await self._store.db.execute(
                 "UPDATE task_queue SET result=? WHERE id=?",
-                (json.dumps(data, ensure_ascii=False), row["id"]),
+                (json.dumps(data, ensure_ascii=False), row_id),
             )
-            created += 1
+        await self._store.db.commit()
         if created:
-            await self._store.db.commit()
-            logger.info("linear.sync", created=created)
+            logger.info("linear.sync", created=created, judged=len(pending))
 
     async def start(self, store=None) -> None:
         await self._bg.start(store)
