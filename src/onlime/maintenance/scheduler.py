@@ -84,67 +84,34 @@ class SchedulerTask(BackgroundTask):
             self._sent_today["monthly"] = today
 
     async def _send_morning_brief(self, settings: Any, tz: ZoneInfo, today: str) -> None:
-        parts = [f"☀️ {today} 모닝 브리프\n"]
+        """LLM-composed action brief from TaskFeed + calendar (PRD §10).
 
-        # 1. Today's calendar
-        if settings.gcal.enabled:
-            try:
-                from pathlib import Path
+        Replaces the old calendar-dump + retry-queue count, which reported
+        Onlime's plumbing instead of what the user should actually do.
+        """
+        from onlime.daily_brief import build_morning_brief
 
-                token_path = Path(settings.gcal.token_file).expanduser()
-                if token_path.exists():
-                    from onlime.connectors.gcal import format_events_text, get_events
-
-                    start = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
-                    end = start + timedelta(days=1)
-                    events = await get_events(start, end)
-                    if events:
-                        parts.append("📅 오늘 일정")
-                        parts.append(format_events_text(events))
-                    else:
-                        parts.append("📅 오늘 일정 없음")
-            except Exception:
-                logger.warning("scheduler.gcal_failed")
-
-        # 2. Pending retries
-        if self._store:
-            try:
-                failed = await self._store.get_retryable_events(max_retries=3)
-                if failed:
-                    parts.append(f"\n⚠️ 미처리 항목 {len(failed)}건")
-            except Exception:
-                pass
-
-        await self._send_telegram("\n".join(parts))
+        try:
+            text = await build_morning_brief(self._store, tz=tz)
+        except Exception:
+            logger.exception("scheduler.morning_brief_failed")
+            return
+        await self._send_telegram(text)
         logger.info("scheduler.morning_brief_sent")
 
     async def _send_daily_summary(self, settings: Any, today: str) -> None:
-        if self._store is None:
-            return
+        """Deterministic evening wrap-up — completed/remaining + tomorrow.
 
-        parts = [f"🌙 {today} 하루 요약\n"]
+        Replaces the old "오늘 저장한 노트 N건 / 실패 N건" telemetry.
+        """
+        from onlime.daily_brief import build_evening_summary
 
         try:
-            # Events processed today
-            cursor = await self._store.db.execute(
-                "SELECT COUNT(*) FROM events WHERE date(created_at)=? AND status='done'",
-                (today,),
-            )
-            count = (await cursor.fetchone())[0]
-            parts.append(f"📝 오늘 저장한 노트: {count}건")
-
-            # Failed today
-            cursor = await self._store.db.execute(
-                "SELECT COUNT(*) FROM events WHERE date(created_at)=? AND status='failed'",
-                (today,),
-            )
-            fail_count = (await cursor.fetchone())[0]
-            if fail_count:
-                parts.append(f"⚠️ 실패: {fail_count}건")
+            text = await build_evening_summary(self._store)
         except Exception:
-            logger.warning("scheduler.summary_query_failed")
-
-        await self._send_telegram("\n".join(parts))
+            logger.exception("scheduler.daily_summary_failed")
+            return
+        await self._send_telegram(text)
         logger.info("scheduler.daily_summary_sent")
 
     async def _generate_weekly_review(self, settings: Any) -> None:
