@@ -21,8 +21,8 @@ from onlime.processors.name_resolver import (
 from onlime.processors.people_resolver import PeopleResolver
 from onlime.processors.people_crm import PeopleCRM
 from onlime.processors.action_lifecycle import ActionLifecycle
-from onlime.processors.action_items import extract_action_items, format_action_items_daily
-from onlime.processors.summarizer import MIN_SUMMARIZE_LENGTH, generate_title, summarize
+from onlime.processors.action_items import extract_action_items
+from onlime.processors.summarizer import generate_title, summarize
 from onlime.state.store import StateStore
 
 logger = structlog.get_logger()
@@ -331,12 +331,10 @@ class Engine:
     async def _send_action_items_telegram(
         self, chat_id: int, action_items: list[dict], event_id: str,
     ) -> None:
-        """Send action items as Telegram message with inline complete buttons."""
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        """Send action items as a Telegram message."""
         from telegram.constants import ParseMode
 
         lines = ["<b>액션 아이템:</b>"]
-        buttons: list[list[InlineKeyboardButton]] = []
         for item in action_items:
             task_text = item["task"]
             owner = f" (담당: {item['owner']})" if item.get("owner") else ""
@@ -353,6 +351,112 @@ class Engine:
             )
         except Exception:
             logger.warning("engine.action_items_telegram_failed", event_id=event_id)
+
+    async def _send_action_confirmation_request(
+        self,
+        chat_id: int,
+        task_id: int,
+        item: dict[str, Any],
+        note_path: Any,
+        vault_root: Any,
+        event_id: str,
+    ) -> None:
+        """Ask the user before turning a TIRO-extracted candidate into real todos."""
+        from html import escape as html_escape
+
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from telegram.constants import ParseMode
+
+        rel_path = note_path.relative_to(vault_root.expanduser())
+        task = html_escape((item.get("task") or "").strip() or "내용 없음")
+        owner = html_escape((item.get("owner") or "").strip() or "나/미정")
+        due = html_escape((item.get("due_date") or "").strip() or "미정")
+        source = html_escape(str(rel_path))
+        text = (
+            "<b>TIRO에서 할 일 후보를 찾았습니다.</b>\n"
+            "이게 내가 할 일 맞나요?\n\n"
+            f"<b>작업:</b> {task}\n"
+            f"<b>담당:</b> {owner}\n"
+            f"<b>기한:</b> {due}\n"
+            f"<b>출처:</b> <code>{source}</code>\n\n"
+            "승인하면 Obsidian todo와 Linear에 함께 추가합니다.\n"
+            f"기한이나 작업이 부족하면 <code>todo:{task_id} 2026-07-03까지 구체적인 작업</code> 형식으로 답장해주세요."
+        )
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("투두 추가", callback_data=f"todo_add:{task_id}"),
+            InlineKeyboardButton("아님", callback_data=f"todo_reject:{task_id}"),
+        ]])
+        try:
+            await self._telegram_app.bot.send_message(
+                chat_id=chat_id,
+                text=text[:4096],
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            logger.warning(
+                "engine.action_confirmation_telegram_failed",
+                event_id=event_id,
+                task_id=task_id,
+            )
+
+    async def _stage_action_confirmation_requests(
+        self,
+        action_items: list[dict[str, Any]],
+        raw: RawEvent,
+        note_path: Any,
+        vault_root: Any,
+        chat_id: int | None,
+        event_id: str,
+    ) -> None:
+        """Persist TIRO action candidates and ask the owner to approve them."""
+        target_chat_id = chat_id
+        if target_chat_id is None:
+            allowed = get_settings().telegram_bot.allowed_user_ids
+            target_chat_id = allowed[0] if allowed else None
+
+        for item in action_items:
+            data = {
+                **item,
+                "source_note": note_path.stem,
+                "source_note_path": str(note_path),
+                "source_event_id": raw.id,
+                "source_timestamp": raw.timestamp.isoformat(),
+                "source_type": raw.source.value,
+            }
+            try:
+                task_id = await self.state.enqueue_task(
+                    "action_item", str(note_path), priority=3,
+                )
+                await self.state.update_action_item(
+                    task_id,
+                    data=data,
+                    status="needs_confirmation",
+                )
+            except Exception:
+                logger.warning(
+                    "engine.action_confirmation_save_failed",
+                    event_id=event_id,
+                    task=(item.get("task") or "")[:80],
+                )
+                continue
+
+            if target_chat_id and self._telegram_app:
+                await self._send_action_confirmation_request(
+                    target_chat_id,
+                    task_id,
+                    data,
+                    note_path,
+                    vault_root,
+                    event_id,
+                )
+            else:
+                logger.warning(
+                    "engine.action_confirmation_no_telegram_target",
+                    event_id=event_id,
+                    task_id=task_id,
+                )
 
     # ------------------------------------------------------------------
     # Main pipeline orchestrator
@@ -567,43 +671,58 @@ class Engine:
                 except Exception:
                     logger.warning("engine.daily_note_link_failed", event_id=event_id)
 
-            # 6b. Save action items to task_queue + daily todo
+            # 6b. Save action items. TIRO/conversation items require explicit approval
+            # before they become real todos in Obsidian/Linear.
             if action_items:
-                import json as _json
                 for item in action_items:
                     item["source_note"] = note_path.stem
-                _flags = getattr(get_settings(), "feature_flags", None)
-                if (
-                    _flags
-                    and getattr(_flags, "action_lifecycle", False)
-                    and self._action_lifecycle is not None
-                ):
-                    try:
-                        await self._action_lifecycle.insert_from_extraction(
-                            items=action_items,
-                            event_id=raw.id,
-                            source_note_path=str(note_path),
-                        )
-                    except Exception:
-                        logger.exception("engine.action_lifecycle_failed", event_id=event_id)
+                # Quality gate (PRD §9): normalize self-owner, drop past dues,
+                # demote chores, collapse clear duplicates, tag ontology layer —
+                # so confirmation cards / TaskFeed receive clean candidates.
+                from onlime.processors.action_quality import apply_quality_gate
+                action_items = apply_quality_gate(action_items)
+                requires_confirmation = (
+                    raw.source == SourceType.TIRO
+                    or raw.content_type == ContentType.CONVERSATION
+                )
+                if requires_confirmation:
+                    await self._stage_action_confirmation_requests(
+                        action_items,
+                        raw,
+                        note_path,
+                        vault_root,
+                        chat_id,
+                        event_id,
+                    )
                 else:
+                    _flags = getattr(get_settings(), "feature_flags", None)
+                    if (
+                        _flags
+                        and getattr(_flags, "action_lifecycle", False)
+                        and self._action_lifecycle is not None
+                    ):
+                        try:
+                            await self._action_lifecycle.insert_from_extraction(
+                                items=action_items,
+                                event_id=raw.id,
+                                source_note_path=str(note_path),
+                            )
+                        except Exception:
+                            logger.exception("engine.action_lifecycle_failed", event_id=event_id)
+                    else:
+                        try:
+                            for item in action_items:
+                                task_id = await self.state.enqueue_task(
+                                    "action_item", str(note_path), priority=3,
+                                )
+                                await self.state.update_action_item(task_id, data=item)
+                        except Exception:
+                            logger.warning("engine.action_items_save_failed", event_id=event_id)
                     try:
-                        for item in action_items:
-                            task_id = await self.state.enqueue_task(
-                                "action_item", str(note_path), priority=3,
-                            )
-                            await self.state.db.execute(
-                                "UPDATE task_queue SET result = ? WHERE id = ?",
-                                (_json.dumps(item, ensure_ascii=False), task_id),
-                            )
-                        await self.state.db.commit()
+                        from onlime.outputs.vault import append_to_daily_todo
+                        append_to_daily_todo(vault_root, raw.timestamp, action_items)
                     except Exception:
-                        logger.warning("engine.action_items_save_failed", event_id=event_id)
-                try:
-                    from onlime.outputs.vault import append_to_daily_todo
-                    append_to_daily_todo(vault_root, raw.timestamp, action_items)
-                except Exception:
-                    logger.warning("engine.action_items_daily_failed", event_id=event_id)
+                        logger.warning("engine.action_items_daily_failed", event_id=event_id)
 
             # 7. Update state
             await self.state.update_event_status(raw.id, "done", obsidian_path=str(note_path))
@@ -615,8 +734,11 @@ class Engine:
                 await self._send_telegram_confirmation(
                     chat_id, message_id, note_path, vault_root, event_id,
                 )
-                # 8a. Send action items with inline buttons
-                if action_items:
+                # 8a. Send action item summary for non-confirmation flows.
+                if action_items and not (
+                    raw.source == SourceType.TIRO
+                    or raw.content_type == ContentType.CONVERSATION
+                ):
                     await self._send_action_items_telegram(
                         chat_id, action_items, event_id,
                     )
