@@ -8,6 +8,7 @@ import pytest
 import onlime.connectors.telegram as telegram_connector
 from onlime.config import Settings
 from onlime.connectors.telegram import TelegramConnector
+from onlime.state.store import StateStore
 
 
 class FakeChat:
@@ -36,6 +37,18 @@ def _settings(*, allowed_user_ids: list[int]) -> Settings:
     settings = Settings()
     settings.telegram_bot.allowed_user_ids = allowed_user_ids
     return settings
+
+
+async def _make_store(tmp_path) -> StateStore:
+    store = StateStore(tmp_path / "state.db")
+    await store.open()
+    return store
+
+
+async def _stage_candidate(store: StateStore, data: dict) -> int:
+    task_id = await store.enqueue_task("action_item", data.get("source_note_path", "meeting.md"), priority=3)
+    await store.update_action_item(task_id, data=data, status="needs_confirmation")
+    return task_id
 
 
 @pytest.mark.asyncio
@@ -204,3 +217,146 @@ async def test_start_sets_queue(monkeypatch):
     await connector.start(q)
 
     assert connector._queue is q
+
+
+def test_parse_todo_detail_reply_extracts_id_due_date_and_task():
+    parsed = telegram_connector._parse_todo_detail_reply(
+        "todo:123 2026-07-03까지 계약서 초안을 검토하고 수정 의견 보내기"
+    )
+
+    assert parsed == {
+        "task_id": 123,
+        "task": "계약서 초안을 검토하고 수정 의견 보내기",
+        "due_date": "2026-07-03",
+    }
+
+
+def test_todo_detail_issue_requires_exact_due_date():
+    assert telegram_connector._todo_detail_issue({
+        "task": "계약서 초안을 검토하고 수정 의견 보내기",
+        "due_date": "",
+    }) == "기한을 YYYY-MM-DD 형식으로 정해야 합니다."
+    assert telegram_connector._todo_detail_issue({
+        "task": "계약서 초안을 검토하고 수정 의견 보내기",
+        "due_date": "2026-07-03",
+    }) is None
+
+
+@pytest.mark.asyncio
+async def test_approve_action_candidate_adds_action_obsidian_and_linear(tmp_path, monkeypatch):
+    settings = _settings(allowed_user_ids=[123])
+    settings.vault.root = tmp_path
+    monkeypatch.setattr(telegram_connector, "get_settings", lambda: settings)
+
+    import onlime.outputs.linear as linear_mod
+    import onlime.outputs.vault as vault_mod
+
+    linear_calls: list[dict] = []
+
+    async def fake_create_issue_for_action_item(action, *, source_note=None):
+        linear_calls.append({"action": action, "source_note": source_note})
+        return {
+            "created": True,
+            "issue": {"id": "uuid-1", "identifier": "ON-1", "url": "https://linear.app/on/ON-1"},
+        }
+
+    appended: list[dict] = []
+
+    def fake_append_to_daily_todo(vault_root, ts, items):
+        appended.append({"vault_root": vault_root, "ts": ts, "items": items})
+        return tmp_path / "daily.md"
+
+    monkeypatch.setattr(linear_mod, "create_issue_for_action_item", fake_create_issue_for_action_item)
+    monkeypatch.setattr(vault_mod, "append_to_daily_todo", fake_append_to_daily_todo)
+
+    store = await _make_store(tmp_path)
+    try:
+        task_id = await _stage_candidate(store, {
+            "task": "계약서 초안을 검토하고 수정 의견 보내기",
+            "owner": "나",
+            "due_date": "2026-07-03",
+            "source_note": "2026-06-30 통화",
+            "source_note_path": str(tmp_path / "meeting.md"),
+            "source_event_id": "tiro-1",
+            "source_timestamp": "2026-06-30T09:00:00",
+        })
+        connector = TelegramConnector()
+        connector.set_store(store)
+
+        message = await connector._approve_action_candidate(task_id)
+
+        assert "추가했습니다." in message
+        row = await store.get_action_item(task_id)
+        assert row is not None
+        assert row["status"] == "done"
+        assert row["data"]["linear_id"] == "ON-1"
+        assert row["data"]["obsidian_done"] is True
+        actions = await store.get_actions_by_state("open")
+        assert len(actions) == 1
+        assert actions[0]["task_text"] == "계약서 초안을 검토하고 수정 의견 보내기"
+        assert actions[0]["due_at"] == "2026-07-03"
+        assert appended[0]["items"][0]["source_note"] == "2026-06-30 통화"
+        assert linear_calls[0]["source_note"] == "2026-06-30 통화"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_approve_action_candidate_keeps_linear_failed_retryable(tmp_path, monkeypatch):
+    settings = _settings(allowed_user_ids=[123])
+    settings.vault.root = tmp_path
+    monkeypatch.setattr(telegram_connector, "get_settings", lambda: settings)
+
+    import onlime.outputs.linear as linear_mod
+    import onlime.outputs.vault as vault_mod
+
+    def fake_append_to_daily_todo(vault_root, ts, items):
+        return tmp_path / "daily.md"
+
+    async def fake_linear_failed(action, *, source_note=None):
+        return {"created": False, "error": "api down"}
+
+    monkeypatch.setattr(vault_mod, "append_to_daily_todo", fake_append_to_daily_todo)
+    monkeypatch.setattr(linear_mod, "create_issue_for_action_item", fake_linear_failed)
+
+    store = await _make_store(tmp_path)
+    try:
+        task_id = await _stage_candidate(store, {
+            "task": "투자자에게 업데이트 메일 보내기",
+            "owner": "",
+            "due_date": "2026-07-04",
+            "source_note": "2026-06-30 통화",
+            "source_note_path": str(tmp_path / "meeting.md"),
+            "source_event_id": "tiro-2",
+            "source_timestamp": "2026-06-30T09:00:00",
+        })
+        connector = TelegramConnector()
+        connector.set_store(store)
+
+        message = await connector._approve_action_candidate(task_id)
+
+        assert "Linear 생성이 완료되지 않았습니다" in message
+        row = await store.get_action_item(task_id)
+        assert row is not None
+        assert row["status"] == "linear_failed"
+        assert row["data"]["linear_error"] == "api down"
+        assert row["data"]["obsidian_done"] is True
+        assert row["data"]["action_task_id"]
+
+        async def fake_linear_ok(action, *, source_note=None):
+            return {
+                "created": True,
+                "issue": {"id": "uuid-2", "identifier": "ON-2", "url": "https://linear.app/on/ON-2"},
+            }
+
+        monkeypatch.setattr(linear_mod, "create_issue_for_action_item", fake_linear_ok)
+        retry_message = await connector._approve_action_candidate(task_id)
+
+        assert "추가했습니다." in retry_message
+        row = await store.get_action_item(task_id)
+        assert row is not None
+        assert row["status"] == "done"
+        actions = await store.get_actions_by_state("open")
+        assert len(actions) == 1
+    finally:
+        await store.close()

@@ -10,7 +10,6 @@ account=linear-api-key) or LINEAR_API_KEY. A target team is required.
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
@@ -24,6 +23,14 @@ from onlime.security.secrets import get_secret_or_env
 logger = structlog.get_logger()
 
 _API = "https://api.linear.app/graphql"
+
+
+def _linear_api_key() -> str | None:
+    settings = get_settings()
+    try:
+        return get_secret_or_env(settings.linear.api_key_account, "LINEAR_API_KEY")
+    except RuntimeError:
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -113,6 +120,49 @@ def build_issue(action: dict[str, Any], source_note: str | None = None) -> tuple
         lines.append(f"**출처:** {src}")
     lines.append("\n_Onlime · Tiro 회의에서 자동 추출_")
     return title[:255], "\n".join(lines)
+
+
+async def create_issue_for_action_item(
+    action: dict[str, Any],
+    *,
+    source_note: str | None = None,
+) -> dict[str, Any]:
+    """Create one Linear issue for a user-approved action item.
+
+    Unlike the background sync, this skips LLM judging because the Telegram
+    approval is the quality gate.
+    """
+    settings = get_settings()
+    if not settings.linear.enabled:
+        return {"created": False, "skipped": "linear disabled"}
+    api_key = _linear_api_key()
+    if not api_key:
+        return {"created": False, "skipped": "no Linear API key"}
+
+    client = LinearClient(api_key, settings.linear.request_timeout_seconds)
+    try:
+        team_id = await client.resolve_team_id(
+            settings.linear.team_id,
+            settings.linear.team_key,
+        )
+    except Exception as exc:
+        return {"created": False, "error": sanitize_exc(exc)}
+    if not team_id:
+        return {"created": False, "skipped": "Linear team not configured"}
+
+    project = (action.get("project") or "").strip()
+    try:
+        label_id = await client.ensure_label(team_id, project) if project else None
+    except Exception:
+        label_id = None
+    title, desc = build_issue(action, source_note=source_note)
+    if project:
+        desc = f"**프로젝트:** {project}\n\n" + desc
+    try:
+        issue = await client.create_issue_full(team_id, title, desc, label_id)
+    except Exception as exc:
+        return {"created": False, "error": sanitize_exc(exc)}
+    return {"created": True, "issue": issue}
 
 
 # --------------------------------------------------------------------------- #
@@ -235,7 +285,12 @@ class LinearClient:
 # --------------------------------------------------------------------------- #
 
 class LinearSyncTask:
-    """Create Linear issues for new meeting action items (task_queue)."""
+    """Legacy task_queue sync guard.
+
+    User-approved Telegram confirmations now create Linear issues immediately.
+    This background task intentionally avoids converting legacy pending rows,
+    because those rows were extracted before explicit approval existed.
+    """
 
     name = "linear_sync"
 
@@ -254,93 +309,14 @@ class LinearSyncTask:
         self._bg = _Task(interval_seconds)
         self._store = None
 
-    def _key(self) -> str | None:
-        settings = get_settings()
-        try:
-            return get_secret_or_env(settings.linear.api_key_account, "LINEAR_API_KEY")
-        except RuntimeError:
-            return None
-
     async def _sync(self) -> None:
         settings = get_settings()
         if not settings.linear.enabled or self._store is None:
             return
-        api_key = self._key()
-        if not api_key:
-            logger.info("linear.skipped", reason="no API key (Keychain onlime/linear-api-key)")
-            return
-
-        client = LinearClient(api_key, settings.linear.request_timeout_seconds)
-        try:
-            team_id = await client.resolve_team_id(
-                settings.linear.team_id, settings.linear.team_key
-            )
-        except Exception as exc:
-            logger.warning("linear.team_resolve_failed", error=sanitize_exc(exc))
-            return
-        if not team_id:
-            logger.info("linear.skipped", reason="team not set (linear.team_id/team_key)")
-            return
-
-        # Pending action items not yet pushed to / skipped for Linear.
-        cursor = await self._store.db.execute(
-            "SELECT id, input_path, result FROM task_queue "
-            "WHERE task_type='action_item' AND status='pending' "
-            "ORDER BY created_at DESC LIMIT 60"
+        logger.info(
+            "linear.background_sync_skipped",
+            reason="Linear issues are created only after Telegram confirmation",
         )
-        pending: list[dict[str, Any]] = []
-        for r in await cursor.fetchall():
-            row = dict(r)
-            try:
-                data = json.loads(row.get("result") or "{}")
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if not isinstance(data, dict) or data.get("linear_id") or data.get("linear_skip"):
-                continue
-            data["_row_id"] = row["id"]
-            pending.append(data)
-        if not pending:
-            return
-
-        # Quality gate: only real, trackable tasks become issues. Everything
-        # else is marked skip so it is never re-judged or created.
-        kept = await judge_action_items(pending)
-        kept_by_row = {k["_row_id"]: k for k in kept if "_row_id" in k}
-
-        created = 0
-        label_cache: dict[str, str | None] = {}
-        for data in pending:
-            row_id = data["_row_id"]
-            picked = kept_by_row.get(row_id)
-            if picked is None:
-                data["linear_skip"] = "not_actionable"
-            else:
-                project = picked.get("project", "기타")
-                if project not in label_cache:
-                    label_cache[project] = await client.ensure_label(team_id, project)
-                title, desc = build_issue(
-                    {**data, "task": picked.get("refined_title") or data.get("task")},
-                    source_note=data.get("source_note"),
-                )
-                desc = f"**프로젝트:** {project}\n\n" + desc
-                try:
-                    issue = await client.create_issue_full(
-                        team_id, title, desc, label_cache[project]
-                    )
-                except Exception as exc:
-                    logger.warning("linear.create_failed", error=sanitize_exc(exc))
-                    continue
-                data["linear_id"] = issue.get("identifier")
-                data["linear_url"] = issue.get("url")
-                created += 1
-            data.pop("_row_id", None)
-            await self._store.db.execute(
-                "UPDATE task_queue SET result=? WHERE id=?",
-                (json.dumps(data, ensure_ascii=False), row_id),
-            )
-        await self._store.db.commit()
-        if created:
-            logger.info("linear.sync", created=created, judged=len(pending))
 
     async def start(self, store=None) -> None:
         await self._bg.start(store)

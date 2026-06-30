@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -40,6 +41,54 @@ def _detect_content_type(text: str) -> ContentType:
     if url_pattern.search(text):
         return ContentType.LINK
     return ContentType.MESSAGE
+
+
+_TODO_REPLY_RE = re.compile(r"^todo\s*:?\s*(?P<id>\d+)\s*:?\s*(?P<body>.+)$", re.I | re.S)
+_TODO_DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+
+
+def _parse_todo_detail_reply(text: str) -> dict[str, Any] | None:
+    """Parse `todo:123 2026-07-03까지 구체적인 작업` replies."""
+    match = _TODO_REPLY_RE.match(text.strip())
+    if not match:
+        return None
+    body = match.group("body").strip()
+    date_match = _TODO_DATE_RE.search(body)
+    if not date_match:
+        return {"task_id": int(match.group("id")), "error": "missing_due_date"}
+    due_date = date_match.group(1)
+    try:
+        datetime.strptime(due_date, "%Y-%m-%d").date()
+    except ValueError:
+        return {"task_id": int(match.group("id")), "error": "invalid_due_date"}
+    task = (body[:date_match.start()] + body[date_match.end():]).strip()
+    task = re.sub(r"\b(due|deadline)\b\s*[:：]?", "", task, flags=re.I)
+    task = re.sub(r"(까지|기한\s*[:：]?)", "", task).strip(" \t\n:：,-")
+    if task.startswith("에 "):
+        task = task[2:].strip()
+    return {"task_id": int(match.group("id")), "task": task, "due_date": due_date}
+
+
+def _todo_detail_issue(item: dict[str, Any]) -> str | None:
+    """Return why a candidate is not concrete enough to confirm, if any."""
+    task = (item.get("task") or "").strip()
+    due_date = (item.get("due_date") or "").strip()
+    if not due_date or not _TODO_DATE_RE.fullmatch(due_date):
+        return "기한을 YYYY-MM-DD 형식으로 정해야 합니다."
+    try:
+        datetime.strptime(due_date, "%Y-%m-%d")
+    except ValueError:
+        return "기한이 실제 날짜가 아닙니다."
+    if len(task.replace(" ", "")) < 6:
+        return "작업 내용이 너무 짧습니다."
+    return None
+
+
+def _todo_detail_request(task_id: int) -> str:
+    return (
+        f"구체적인 작업과 기한을 이렇게 보내주세요:\n"
+        f"todo:{task_id} 2026-07-03까지 계약서 초안을 검토하고 수정 의견 보내기"
+    )
 
 
 def _build_raw_event(
@@ -229,6 +278,9 @@ class TelegramConnector(BaseConnector):
             return
 
         text = update.message.text
+        if await self._handle_todo_detail_reply(update, text):
+            return
+
         content_type = _detect_content_type(text)
         hashtags = extract_hashtags(text)
 
@@ -300,6 +352,151 @@ class TelegramConnector(BaseConnector):
             from onlime.errors import humanize_error
             await update.message.reply_text(f"⚠️ {humanize_error(exc)}")  # type: ignore[union-attr]
 
+    async def _handle_todo_detail_reply(self, update: Update, text: str) -> bool:
+        """Handle concrete due-date/task replies for pending TIRO todo candidates."""
+        if not text.strip().lower().startswith("todo"):
+            return False
+        if not update.message:
+            return True
+        parsed = _parse_todo_detail_reply(text)
+        if not parsed:
+            await update.message.reply_text("형식을 확인해주세요.\n" + _todo_detail_request(0))
+            return True
+        task_id = parsed["task_id"]
+        if parsed.get("error"):
+            await update.message.reply_text(_todo_detail_request(task_id))
+            return True
+        task = (parsed.get("task") or "").strip()
+        if not task:
+            await update.message.reply_text(_todo_detail_request(task_id))
+            return True
+        message = await self._approve_action_candidate(
+            task_id,
+            data_override={"task": task, "due_date": parsed["due_date"]},
+        )
+        await update.message.reply_text(message)
+        return True
+
+    async def _approve_action_candidate(
+        self,
+        task_id: int,
+        *,
+        data_override: dict[str, Any] | None = None,
+    ) -> str:
+        """Turn a confirmed candidate into action_lifecycle + Obsidian + Linear."""
+        if not self._store:
+            return "상태 저장소가 초기화되지 않았습니다."
+        row = await self._store.get_action_item(task_id)
+        if not row:
+            return "할 일 후보를 찾을 수 없습니다."
+        status = row.get("status")
+        if status == "done":
+            return "이미 추가된 할 일입니다."
+        if status == "rejected":
+            return "이미 제외한 후보입니다."
+        if status not in {"needs_confirmation", "linear_failed"}:
+            return "확인 대기 중인 할 일 후보가 아닙니다."
+
+        data = dict(row.get("data") or {})
+        if data_override:
+            data.update(data_override)
+
+        detail_issue = _todo_detail_issue(data)
+        if detail_issue:
+            await self._store.update_action_item(task_id, data=data, status=status)
+            return f"{detail_issue}\n{_todo_detail_request(task_id)}"
+
+        action_task_id = data.get("action_task_id")
+        if not action_task_id:
+            try:
+                if self._action_lifecycle:
+                    ids = await self._action_lifecycle.insert_from_extraction(
+                        items=[data],
+                        event_id=data.get("source_event_id") or "",
+                        source_note_path=data.get("source_note_path"),
+                    )
+                    action_task_id = ids[0] if ids else None
+                else:
+                    owner = (data.get("owner") or "").strip() or None
+                    if owner and owner.lower() in {"나", "self", "me", "i", "본인"}:
+                        owner = None
+                    action_task_id = await self._store.insert_action(
+                        task_text=(data.get("task") or "").strip(),
+                        owner=owner,
+                        source_event_id=data.get("source_event_id"),
+                        source_note_path=data.get("source_note_path"),
+                        due_at=data.get("due_date") or None,
+                        notes=data.get("context") or None,
+                    )
+                if action_task_id:
+                    data["action_task_id"] = action_task_id
+            except Exception as exc:
+                logger.exception("telegram.todo_action_insert_failed", task_id=task_id)
+                await self._store.update_action_item(
+                    task_id,
+                    data=data,
+                    status="needs_confirmation",
+                    error=str(exc),
+                )
+                return "할 일 DB 추가에 실패했습니다. 로그를 확인해주세요."
+
+        if not data.get("obsidian_done"):
+            try:
+                from onlime.outputs.vault import append_to_daily_todo
+
+                ts_raw = data.get("source_timestamp")
+                try:
+                    ts = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                except (TypeError, ValueError):
+                    ts = datetime.now()
+                append_to_daily_todo(get_settings().vault.root, ts, [data])
+                data["obsidian_done"] = True
+            except Exception as exc:
+                logger.exception("telegram.todo_obsidian_failed", task_id=task_id)
+                await self._store.update_action_item(
+                    task_id,
+                    data=data,
+                    status="needs_confirmation",
+                    error=str(exc),
+                )
+                return "Obsidian todo 추가에 실패했습니다. 로그를 확인해주세요."
+
+        from onlime.outputs.linear import create_issue_for_action_item
+
+        linear_result = await create_issue_for_action_item(
+            data,
+            source_note=data.get("source_note"),
+        )
+        if linear_result.get("created"):
+            issue = linear_result.get("issue") or {}
+            data["linear_id"] = issue.get("identifier")
+            data["linear_uuid"] = issue.get("id")
+            data["linear_url"] = issue.get("url")
+            data["confirmed_at"] = datetime.now().isoformat()
+            await self._store.update_action_item(
+                task_id,
+                data=data,
+                status="done",
+                completed=True,
+            )
+            linear_label = data.get("linear_id") or data.get("linear_url") or "생성됨"
+            return f"추가했습니다.\n- Obsidian: 추가됨\n- Linear: {linear_label}"
+
+        data["linear_error"] = linear_result.get("error")
+        data["linear_skip"] = linear_result.get("skipped")
+        await self._store.update_action_item(
+            task_id,
+            data=data,
+            status="linear_failed",
+            error=data.get("linear_error") or data.get("linear_skip"),
+        )
+        reason = data.get("linear_error") or data.get("linear_skip") or "unknown"
+        return (
+            "Obsidian에는 추가했지만 Linear 생성이 완료되지 않았습니다.\n"
+            f"- 이유: {reason}\n"
+            f"- 설정을 고친 뒤 같은 후보를 다시 승인하거나 `{_todo_detail_request(task_id)}` 형식으로 다시 보내주세요."
+        )
+
     async def _handle_callback(self, update: Update, context: Any) -> None:
         """Handle inline keyboard callback queries (e.g. action item completion)."""
         query = update.callback_query
@@ -333,6 +530,45 @@ class TelegramConnector(BaseConnector):
                         pass
                 else:
                     await query.answer("할 일을 찾을 수 없습니다.")
+            else:
+                await query.answer("상태 저장소가 초기화되지 않았습니다.")
+        elif data.startswith("todo_add:"):
+            task_id_str = data[len("todo_add:"):]
+            try:
+                task_id = int(task_id_str)
+            except ValueError:
+                await query.answer("잘못된 후보 ID입니다.")
+                return
+            message = await self._approve_action_candidate(task_id)
+            await query.answer("처리했습니다.")
+            try:
+                await query.message.edit_text(f"{query.message.text or ''}\n\n{message}")
+            except Exception:
+                pass
+        elif data.startswith("todo_reject:"):
+            task_id_str = data[len("todo_reject:"):]
+            try:
+                task_id = int(task_id_str)
+            except ValueError:
+                await query.answer("잘못된 후보 ID입니다.")
+                return
+            if self._store:
+                row = await self._store.get_action_item(task_id)
+                if not row:
+                    await query.answer("할 일 후보를 찾을 수 없습니다.")
+                    return
+                data_payload = dict(row.get("data") or {})
+                await self._store.update_action_item(
+                    task_id,
+                    data=data_payload,
+                    status="rejected",
+                    completed=True,
+                )
+                await query.answer("추가하지 않았습니다.")
+                try:
+                    await query.message.edit_text(f"{query.message.text or ''}\n\n추가하지 않음")
+                except Exception:
+                    pass
             else:
                 await query.answer("상태 저장소가 초기화되지 않았습니다.")
         else:
