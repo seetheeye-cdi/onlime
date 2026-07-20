@@ -2,10 +2,15 @@
 # Copy to onlime.toml and customize.
 
 [vault]
-root = "~/Documents/Obsidian/Onlime"
+root = "~/Documents/Obsidian_sinc"
 
 [state]
 dir = "~/.onlime"
+backup_enabled = true
+backup_relative_path = "0.SYSTEM/LLM-Wiki/backups"
+# Optional private cloud-sync folder. Keep account-specific paths in onlime.toml.
+# backup_mirror_dir = "~/Library/CloudStorage/GoogleDrive-account/My Drive/Onlime-DB"
+backup_retention_days = 30
 
 [general]
 timezone = "Asia/Seoul"

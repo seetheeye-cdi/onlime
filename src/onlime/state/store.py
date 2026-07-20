@@ -10,6 +10,8 @@ from typing import Any
 import aiosqlite
 import structlog
 
+from onlime.wiki.schema import KNOWLEDGE_SCHEMA
+
 logger = structlog.get_logger()
 
 _SCHEMA = """
@@ -161,7 +163,7 @@ CREATE TABLE IF NOT EXISTS synthesis_cache (
     hit_count           INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_synth_topic ON synthesis_cache(topic, created_at DESC);
-"""
+""" + KNOWLEDGE_SCHEMA
 
 
 class StateStore:

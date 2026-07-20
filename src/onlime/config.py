@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -49,10 +49,38 @@ class VaultSettings(BaseModel):
 class StateSettings(BaseModel):
     dir: Path = Path("~/.onlime")
     db_file: str = "onlime.db"
+    backup_enabled: bool = True
+    backup_relative_path: Path = Path("0.SYSTEM/LLM-Wiki/backups")
+    backup_mirror_dir: Path | None = None
+    backup_retention_days: int = Field(default=30, ge=1)
+
+    @field_validator("backup_relative_path")
+    @classmethod
+    def _backup_path_must_be_relative(cls, value: Path) -> Path:
+        if value.is_absolute() or ".." in value.parts:
+            raise ValueError("state.backup_relative_path must stay inside the configured vault")
+        return value
+
+    @field_validator("backup_mirror_dir")
+    @classmethod
+    def _backup_mirror_must_be_absolute(cls, value: Path | None) -> Path | None:
+        if value is not None and not value.expanduser().is_absolute():
+            raise ValueError("state.backup_mirror_dir must be an absolute or ~-relative path")
+        return value
 
     @property
     def db_path(self) -> Path:
         return self.dir.expanduser() / self.db_file
+
+    def resolve_backup_dir(self, vault_root: Path) -> Path:
+        """Resolve the configured relative backup directory under the vault."""
+        return vault_root.expanduser() / self.backup_relative_path
+
+    def resolve_backup_mirror_dir(self) -> Path | None:
+        """Resolve the optional private off-device synchronization directory."""
+        if self.backup_mirror_dir is None:
+            return None
+        return self.backup_mirror_dir.expanduser()
 
 
 class GeneralSettings(BaseModel):

@@ -10,6 +10,8 @@ from typing import Any
 import aiosqlite
 import structlog
 
+from onlime.wiki.redaction import index_path, redact_index_document, redact_text
+
 logger = structlog.get_logger()
 
 _FTS_CREATE = (
@@ -55,39 +57,60 @@ class VaultSearch:
     async def index_file(self, path: Path, vault_root: Path) -> None:
         """Index a single markdown file into FTS5."""
         try:
-            content = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             return
 
         rel_path = str(path.relative_to(vault_root))
         title = path.stem
         body = _strip_frontmatter(content)
-        category = _extract_category(rel_path)
+        redacted = redact_index_document(rel_path, title, body)
+        category = redact_text(_extract_category(rel_path))
         updated_at = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
 
         # Upsert: DELETE + INSERT (FTS5 doesn't support UPDATE)
         await self._db.execute(
-            "DELETE FROM vault_fts WHERE path = ?", (rel_path,)
+            "DELETE FROM vault_fts WHERE path IN (?, ?)",
+            (rel_path, index_path(rel_path)),
         )
         await self._db.execute(
             "INSERT INTO vault_fts (path, title, content, category, updated_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (rel_path, title, body, category, updated_at),
+            (redacted.path, redacted.title, redacted.content, category, updated_at),
         )
 
     async def index_vault(self, vault_root: Path) -> int:
         """Full reindex of the vault. Returns number of files indexed."""
         count = 0
-        for md_file in vault_root.rglob("*.md"):
-            # Skip system/hidden files
-            if any(part.startswith(".") for part in md_file.parts):
-                continue
-            await self.index_file(md_file, vault_root)
-            count += 1
-
-        await self._db.commit()
+        expected_paths: set[str] = set()
+        try:
+            for md_file in vault_root.rglob("*.md"):
+                relative = md_file.relative_to(vault_root)
+                if any(part.startswith(".") for part in relative.parts):
+                    continue
+                expected_paths.add(index_path(relative.as_posix()))
+                await self.index_file(md_file, vault_root)
+                count += 1
+            await self.prune_stale_paths(expected_paths)
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
         logger.info("vault_search.indexed", files=count)
         return count
+
+    async def prune_stale_paths(self, expected_paths: set[str]) -> int:
+        """Remove deleted, renamed, or formerly unredacted FTS rows."""
+
+        cursor = await self._db.execute("SELECT path FROM vault_fts")
+        indexed_paths = {str(row[0]) for row in await cursor.fetchall()}
+        stale_paths = sorted(indexed_paths - expected_paths)
+        if stale_paths:
+            await self._db.executemany(
+                "DELETE FROM vault_fts WHERE path = ?",
+                ((path,) for path in stale_paths),
+            )
+        return len(stale_paths)
 
     async def search(
         self,
@@ -124,14 +147,14 @@ class VaultSearch:
         rows = await cursor.fetchall()
         results = [
             {
-                "path": row[0],
-                "title": row[1],
-                "snippet": row[2],
+                "path": redact_text(row[0]),
+                "title": redact_text(row[1]),
+                "snippet": redact_text(row[2]),
                 "rank": row[3],
             }
             for row in rows
         ]
-        logger.info("vault_search.query", query=query, results=len(results))
+        logger.info("vault_search.query", query=redact_text(query), results=len(results))
         return results
 
     async def get_indexed_count(self) -> int:

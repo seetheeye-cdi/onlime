@@ -1,0 +1,4 @@
+interface:
+  display_name: "Socratic"
+  short_description: "Learn by testing your model against grounded Wiki evidence"
+  default_prompt: "Use $socratic to start a Wiki-grounded dialogue on this topic."

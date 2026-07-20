@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import click
 
 from onlime import setup_logging
 from onlime.config import Settings, get_settings
+from onlime.wiki.commands import wiki as wiki_group
 
 _RUNTIME_PROFILE_FULL = "full"
 _RUNTIME_PROFILE_LAPTOP_KAKAO = "laptop_kakao"
@@ -167,6 +169,9 @@ def cli() -> None:
     setup_logging(get_settings().general.log_level)
 
 
+cli.add_command(wiki_group)
+
+
 @cli.command()
 @click.option(
     "--profile",
@@ -187,6 +192,31 @@ def status(profile: str | None) -> None:
     click.echo(f"  DB:     {db_path} ({'exists' if db_path.exists() else 'not created'})")
     click.echo(f"  PID:    {_profile_pid_file(settings)}")
     click.echo(f"  Config: {settings.general.log_level} log level")
+
+
+@cli.command("db-backup")
+def db_backup() -> None:
+    """Create today's verified vault snapshot and optional private mirror."""
+    from onlime.maintenance.db_backup import DBBackupError, create_daily_backup_set
+
+    settings = get_settings()
+    backup_dir = settings.state.resolve_backup_dir(settings.vault.root)
+    try:
+        results = create_daily_backup_set(
+            settings.state.db_path,
+            backup_dir,
+            mirror_dir=settings.state.resolve_backup_mirror_dir(),
+            retention_days=settings.state.backup_retention_days,
+        )
+    except (DBBackupError, FileNotFoundError, OSError, sqlite3.Error, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    for index, result in enumerate(results):
+        label = "" if index == 0 else "Mirror "
+        action = "Created" if result.created else "Already current"
+        click.echo(f"{label}{action}: {result.path}")
+        if result.removed:
+            click.echo(f"{label}expired snapshots removed: {len(result.removed)}")
 
 
 @cli.command()
@@ -214,6 +244,7 @@ async def _run() -> None:
     from onlime.engine import Engine
     from onlime.maintenance import (
         ClaudeSessionSync,
+        DBBackupTask,
         EventRetryTask,
         GCalSyncTask,
         GraphIndexTask,
@@ -399,6 +430,12 @@ async def _run() -> None:
             "DB WAL checkpoint (every 1h)",
             DBCheckpointTask(interval_seconds=3600),
             True,
+        ),
+        (
+            "db_backup",
+            "DB backup (hourly check, one snapshot per day)",
+            DBBackupTask(interval_seconds=3600),
+            settings.state.backup_enabled,
         ),
         (
             "telegram_group_digest",

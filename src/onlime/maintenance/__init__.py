@@ -2,6 +2,7 @@
 
 from onlime.maintenance.base import BackgroundTask
 from onlime.maintenance.claude_sync import ClaudeSessionSync
+from onlime.maintenance.db_backup import DBBackupTask
 from onlime.maintenance.event_retry import EventRetryTask
 from onlime.maintenance.gcal_sync import GCalSyncTask
 from onlime.maintenance.graph_index import GraphIndexTask
@@ -15,6 +16,7 @@ from onlime.maintenance.vault_janitor import VaultJanitor
 __all__ = [
     "BackgroundTask",
     "ClaudeSessionSync",
+    "DBBackupTask",
     "EventRetryTask",
     "GCalSyncTask",
     "GraphIndexTask",

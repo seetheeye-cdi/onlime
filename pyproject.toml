@@ -63,6 +63,9 @@ dev = [
     "pytest-asyncio>=0.23",
     "ruff>=0.5",
 ]
+insane-search = [
+    "curl-cffi==0.15.0",
+]
 
 [project.scripts]
 onlime = "onlime.cli:cli"
