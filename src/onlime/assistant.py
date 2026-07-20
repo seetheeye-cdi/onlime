@@ -805,6 +805,16 @@ async def _execute_tool(
             return f"알 수 없는 도구: {name}"
     except Exception as exc:
         logger.exception("assistant.tool_error", tool=name)
+        # gcal._get_credentials() wraps RefreshError into RuntimeError with Korean message.
+        # Inspect both the exception itself and its chained __cause__ for auth-failure signals.
+        _texts = [str(exc)]
+        _cause = getattr(exc, "__cause__", None)
+        if _cause is not None:
+            _texts.append(str(_cause))
+            _texts.append(type(_cause).__name__)
+        _blob = " ".join(_texts)
+        if any(sig in _blob for sig in ("만료", "setup_gcal", "invalid_grant", "Token has been expired", "RefreshError")):
+            return "Google Calendar 인증이 만료됐습니다. 터미널에서 'python scripts/setup_gcal.py'를 재실행해주세요."
         return f"도구 실행 오류: {exc}"
 
 

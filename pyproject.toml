@@ -49,9 +49,6 @@ dependencies = [
     "pillow>=11.0",
     "pillow-heif>=0.18",
 
-    # STT
-    "faster-whisper>=1.0",
-
     # RAG / MCP
     "lancedb>=0.6",
     "pyarrow>=14.0",
@@ -60,15 +57,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-diarization = [
-    "pyannote.audio>=3.1",
-    "torch>=2.0",
-]
 dev = [
     "pytest>=8.0",
     "pytest-cov",
     "pytest-asyncio>=0.23",
     "ruff>=0.5",
+]
+insane-search = [
+    "curl-cffi==0.15.0",
 ]
 
 [project.scripts]

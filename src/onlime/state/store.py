@@ -10,6 +10,8 @@ from typing import Any
 import aiosqlite
 import structlog
 
+from onlime.wiki.schema import KNOWLEDGE_SCHEMA
+
 logger = structlog.get_logger()
 
 _SCHEMA = """
@@ -161,7 +163,7 @@ CREATE TABLE IF NOT EXISTS synthesis_cache (
     hit_count           INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_synth_topic ON synthesis_cache(topic, created_at DESC);
-"""
+""" + KNOWLEDGE_SCHEMA
 
 
 class StateStore:
@@ -344,6 +346,58 @@ class StateStore:
                 row["data"] = {}
             items.append(row)
         return items
+
+    async def get_action_item(self, task_id: int) -> dict | None:
+        """Fetch a single action_item task_queue row with parsed result data."""
+        cursor = await self.db.execute(
+            """SELECT id, input_path, status, result, error, created_at, completed_at
+               FROM task_queue
+               WHERE id = ? AND task_type = 'action_item'""",
+            (task_id,),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        if item.get("result"):
+            try:
+                item["data"] = json.loads(item["result"])
+            except (json.JSONDecodeError, TypeError):
+                item["data"] = {}
+        else:
+            item["data"] = {}
+        return item
+
+    async def update_action_item(
+        self,
+        task_id: int,
+        *,
+        data: dict[str, Any] | None = None,
+        status: str | None = None,
+        error: str | None = None,
+        completed: bool = False,
+    ) -> bool:
+        """Update a task_queue action_item row without assuming a fixed status set."""
+        existing = await self.get_action_item(task_id)
+        if not existing:
+            return False
+        next_data = data if data is not None else existing.get("data") or {}
+        next_status = status if status is not None else existing.get("status")
+        completed_at = datetime.now().isoformat() if completed else existing.get("completed_at")
+        await self.db.execute(
+            """UPDATE task_queue
+               SET result = ?, status = ?, error = ?, completed_at = ?
+               WHERE id = ? AND task_type = 'action_item'""",
+            (
+                json.dumps(next_data, ensure_ascii=False),
+                next_status,
+                error,
+                completed_at,
+                task_id,
+            ),
+        )
+        await self.db.commit()
+        return True
 
     async def complete_action_item(self, task_id: int) -> bool:
         """Mark an action_item as done."""

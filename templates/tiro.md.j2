@@ -1,0 +1,36 @@
+# {{ event.title }}
+
+> {% if frontmatter.attendees %}👥 {% for p in frontmatter.attendees %}[[{{ p }}]]{{ ", " if not loop.last else "" }}{% endfor %}{% endif %}{% if frontmatter.duration_minutes %} · ⏱ {{ frontmatter.duration_minutes }}분{% endif %}{% if frontmatter.web_url %} · [Tiro 원본]({{ frontmatter.web_url }}){% endif %}
+
+{% if frontmatter.keywords is defined %}
+## 키워드
+
+{% for kw in frontmatter.keywords %}{{ kw }} {% endfor %}
+
+{% endif %}
+{% if event.summary %}
+## 요약
+
+{{ event.summary }}
+
+{% endif %}
+{% if frontmatter.action_items is defined and frontmatter.action_items %}
+## 액션 아이템
+
+{% for item in frontmatter.action_items %}
+- [ ] {{ item.task }}{% if item.owner %} (담당: {{ item.owner }}){% endif %}{% if item.due_date %} (기한: {{ item.due_date }}){% endif %}
+
+{% endfor %}
+{% endif %}
+{% if frontmatter.tiro_summary is defined and frontmatter.tiro_summary %}
+## Tiro 요약
+
+{{ frontmatter.tiro_summary }}
+
+{% endif %}
+{% if frontmatter.transcript is defined and frontmatter.transcript %}
+## 대화 전문
+
+{{ frontmatter.transcript }}
+
+{% endif %}

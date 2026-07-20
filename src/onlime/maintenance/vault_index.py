@@ -11,6 +11,7 @@ from onlime.config import get_settings
 from onlime.maintenance.base import BackgroundTask
 from onlime.search.fts import VaultSearch
 from onlime.search.semantic import SemanticSearch
+from onlime.wiki.redaction import index_path
 
 logger = structlog.get_logger()
 
@@ -57,10 +58,13 @@ class VaultIndexTask(BackgroundTask):
         count = 0
         cutoff = self._last_indexed_at
         self._last_indexed_at = time.time()
+        expected_paths: set[str] = set()
 
         for md_file in vault_root.rglob("*.md"):
-            if any(part.startswith(".") for part in md_file.parts):
+            relative = md_file.relative_to(vault_root)
+            if any(part.startswith(".") for part in relative.parts):
                 continue
+            expected_paths.add(index_path(relative.as_posix()))
             try:
                 if md_file.stat().st_mtime > cutoff:
                     await self._search.index_file(md_file, vault_root)
@@ -71,6 +75,7 @@ class VaultIndexTask(BackgroundTask):
             except OSError:
                 continue
 
-        if count:
+        stale_count = await self._search.prune_stale_paths(expected_paths)
+        if count or stale_count:
             await self._search._db.commit()
         return count

@@ -38,8 +38,28 @@ Thumbs.db
 
 # Onlime local state
 .omc/
+.omx/
 .firecrawl/
 .claude/
+graphify-out/
+obsidian-graph-traversal/
+
+# Private LLM Wiki / database state
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
+0.SYSTEM/LLM-Wiki/.state/
+0.SYSTEM/LLM-Wiki/backups/
+Obsidian_sinc/
 
 # Config with secrets (use onlime.toml.example for template)
 onlime.toml

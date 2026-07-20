@@ -124,6 +124,10 @@ def format_action_items_daily(items: list[dict[str, str]]) -> str:
     lines: list[str] = []
     for item in items:
         line = f"- [ ] {item['task']}"
+        if item.get("due_date"):
+            line += f" (기한: {item['due_date']})"
+        if item.get("owner"):
+            line += f" (담당: {item['owner']})"
         if item.get("source_note"):
             line += f" -- [[{item['source_note']}]]"
         lines.append(line)
