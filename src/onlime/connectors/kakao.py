@@ -8,7 +8,12 @@ Supports two export formats:
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import json
 import re
+import shutil
+import subprocess
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -236,9 +241,15 @@ def _participants(messages: list[dict[str, str]]) -> list[str]:
 class _TxtHandler(FileSystemEventHandler):
     """Watchdog handler that pushes new .txt KakaoTalk exports to the engine queue."""
 
-    def __init__(self, queue: asyncio.Queue[dict[str, Any]], loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        queue: asyncio.Queue[dict[str, Any]],
+        loop: asyncio.AbstractEventLoop,
+        sink: Any = None,
+    ) -> None:
         self._queue = queue
         self._loop = loop
+        self._sink = sink
 
     def on_created(self, event: FileCreatedEvent) -> None:  # type: ignore[override]
         if event.is_directory:
@@ -253,13 +264,16 @@ class _TxtHandler(FileSystemEventHandler):
         if not path.exists():
             return
         try:
-            await _process_export_file(path, self._queue)
+            await _process_export_file(path, self._queue, sink=self._sink)
         except Exception:
             logger.exception("kakao.parse_failed", path=str(path))
 
 
 async def _process_export_file(
-    path: Path, queue: asyncio.Queue[dict[str, Any]]
+    path: Path,
+    queue: asyncio.Queue[dict[str, Any]],
+    *,
+    sink: Any = None,
 ) -> None:
     """Parse a KakaoTalk export file and emit events."""
     settings = get_settings()
@@ -300,15 +314,11 @@ async def _process_export_file(
             },
         }
 
-        await queue.put(event_dict)
+        if sink is not None:
+            await sink.submit(event_dict)
+        else:
+            await queue.put(event_dict)
         logger.info("kakao.emitted", room=room, date=date_str, messages=len(messages))
-
-
-# ---------- kakaocli DB polling ----------
-
-import json
-import shutil
-import subprocess
 
 
 def _find_kakaocli() -> str | None:
@@ -326,8 +336,6 @@ def _kakaocli_db_args() -> list[str]:
         raise RuntimeError("kakao-user-id or kakao-db-key not found in Keychain")
 
     # Derive DB path from user ID + UUID
-    import hashlib, base64
-
     uuid_bytes = subprocess.check_output(
         ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], text=True,
     )
@@ -429,10 +437,22 @@ class KakaoConnector(BaseConnector):
     name = "kakao"
 
     def __init__(self) -> None:
+        super().__init__()
         self._observer: Observer | None = None
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._mode: str = "none"  # "kakaocli" or "txt"
+        self._remote_sink: Any = None
+
+    def set_remote_sink(self, sink: Any) -> None:
+        """Inject remote ingest forwarder for collector mode."""
+        self._remote_sink = sink
+
+    async def _dispatch_event(self, event_dict: dict[str, Any]) -> None:
+        if self._remote_sink is not None:
+            await self._remote_sink.submit(event_dict)
+            return
+        await self.emit(event_dict, self._queue)
 
     def fetch(self, **kwargs: Any) -> list:
         return []
@@ -464,7 +484,7 @@ class KakaoConnector(BaseConnector):
             if not export_dir.exists():
                 export_dir.mkdir(parents=True, exist_ok=True)
             loop = asyncio.get_running_loop()
-            handler = _TxtHandler(queue, loop)
+            handler = _TxtHandler(queue, loop, sink=self._remote_sink)
             self._observer = Observer()
             self._observer.schedule(handler, str(export_dir), recursive=True)
             self._observer.start()
@@ -478,7 +498,7 @@ class KakaoConnector(BaseConnector):
         count = 0
         for path in sorted(export_dir.rglob("*.txt")):
             try:
-                await _process_export_file(path, self._queue)
+                await _process_export_file(path, self._queue, sink=self._remote_sink)
                 count += 1
             except Exception:
                 logger.exception("kakao.initial_scan_failed", path=str(path))
@@ -553,7 +573,7 @@ class KakaoConnector(BaseConnector):
                     },
                 }
 
-                await self.emit(event_dict, self._queue)
+                await self._dispatch_event(event_dict)
 
             logger.info("kakao.chat_done", chat=chat_name, days=len(by_date))
             await asyncio.sleep(0.5)

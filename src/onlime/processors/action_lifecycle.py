@@ -130,11 +130,15 @@ class ActionLifecycle:
         return task_ids
 
     def _resolve_owner(self, raw_owner: str) -> str | None:
-        """Resolve owner through PeopleResolver. Returns None for self/empty/'나'/'me'."""
-        if not raw_owner:
-            return None
-        low = raw_owner.strip().lower()
-        if low in {"", "나", "self", "me", "i", "본인"}:
+        """Resolve owner through PeopleResolver. Returns None for self (the user).
+
+        Uses the shared SELF_ALIASES (최동인/동인/나/본인/…) so a self-owned
+        item isn't mislabeled as delegated — the single biggest raw-extraction
+        defect (157/408 items had owner='최동인'). Safety net for paths that
+        skip the quality gate (e.g. backlog migration).
+        """
+        from onlime.processors.action_quality import normalize_owner
+        if not normalize_owner(raw_owner):
             return None
         try:
             canonical = self._resolver.resolve(raw_owner)

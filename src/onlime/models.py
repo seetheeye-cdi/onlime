@@ -18,6 +18,8 @@ class SourceType(str, Enum):
     GCAL = "gcal"
     VOICE = "voice"
     MANUAL = "manual"
+    TIRO = "tiro"
+    ASIDE = "aside"
 
 
 class ContentType(str, Enum):
@@ -29,6 +31,7 @@ class ContentType(str, Enum):
     ARTICLE = "article"
     VIDEO = "video"
     PHOTO = "photo"
+    CONVERSATION = "conversation"  # Tiro recordings/calls/meetings (transcribed)
 
 
 @dataclass

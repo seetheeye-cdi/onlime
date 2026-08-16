@@ -11,6 +11,9 @@ dir = "~/.onlime"
 timezone = "Asia/Seoul"
 log_level = "INFO"
 
+[runtime]
+profile = "full" # full | laptop_kakao | macmini_core
+
 [kakao]
 enabled = true
 use_kakaocli = true                       # kakaocli DB polling (preferred)
@@ -45,15 +48,40 @@ enabled = true
 calendar_ids = ["primary"]
 schedule_minutes = 15
 
+[aside]
+# Aside AI 브라우저: 본/검색한 것을 daily note "## 웹 활동" 섹션에 다이제스트로 기록.
+enabled = true
+interval_minutes = 30
+max_visits = 40            # 다이제스트당 최대 열람 항목 (vault 폭주 방지)
+# history_path = "~/Library/Application Support/Aside/Default/History"
+# ignore_hosts = ["newtab", "localhost", "accounts.google.com"]
+
+[tiro]
+# Tiro 회의록: 대화 전문을 vault 노트로 수집. API 키 필요(platform.tiro.ooo/dashboard/api-keys).
+# 키는 Keychain에 저장: security add-generic-password -s onlime -a tiro-api-key -w '<KEY>' -U
+enabled = true
+interval_minutes = 20
+lookback_days = 365        # 전체 이력 backfill (엔진이 중복 제거; >150건이면 pagination 필요)
+# api_base = "https://api.tiro.ooo/v1/external"
+
+[notion]
+# Tiro 회의록을 Notion 회의록 DB로 미러링. 통합 토큰 필요(notion.so/my-integrations).
+# 키: security add-generic-password -s onlime -a notion-api-key -w '<TOKEN>' -U
+# 셋업: python scripts/notion_setup.py --list  →  --parent <page_id> --sync
+enabled = true
+interval_minutes = 30
+# database_id 는 setup이 ~/.onlime/notion_db_id 에 자동 저장
+
+[linear]
+# 회의 액션아이템 → Linear 이슈. Personal API key 필요(linear.app → Settings → API).
+# 키: security add-generic-password -s onlime -a linear-api-key -w '<KEY>' -U
+enabled = true
+# team_key = "ENG"   # 또는 team_id. 미설정 시 graceful skip
+interval_minutes = 30
+
 [web]
 enabled = true
 summary_model = "claude"
-
-[stt]
-model = "large-v3-turbo"
-compute_type = "int8"
-device = "cpu"
-language = "ko"
 
 [llm]
 providers = ["claude", "ollama"]

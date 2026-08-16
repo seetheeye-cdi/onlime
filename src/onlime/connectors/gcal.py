@@ -7,11 +7,13 @@ google-api-python-client is synchronous.
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import structlog
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -22,12 +24,22 @@ logger = structlog.get_logger()
 
 _SCOPES = ["https://www.googleapis.com/auth/calendar"]
 
+# Cached credentials singleton + refresh lock (Bug 2 fix)
+_creds_lock = threading.Lock()
+_cached_creds: Credentials | None = None
+_cached_token_mtime: float | None = None
+
 
 def _get_credentials() -> Credentials:
     """Load credentials from token.json with auto-refresh.
 
-    Raises RuntimeError if token.json doesn't exist (run setup_gcal.py first).
+    Raises RuntimeError if token.json doesn't exist (run setup_gcal.py first)
+    or if the token is expired/revoked and cannot be refreshed.
+
+    Uses a module-level lock + singleton to prevent concurrent refresh races.
     """
+    global _cached_creds, _cached_token_mtime
+
     settings = get_settings()
     token_path = Path(settings.gcal.token_file).expanduser()
 
@@ -37,14 +49,33 @@ def _get_credentials() -> Credentials:
             "Run: python scripts/setup_gcal.py"
         )
 
-    creds = Credentials.from_authorized_user_file(str(token_path), _SCOPES)
+    with _creds_lock:
+        current_mtime = token_path.stat().st_mtime
 
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        token_path.write_text(creds.to_json())
-        logger.info("gcal.token_refreshed")
+        # Invalidate cache if the file was replaced (setup_gcal.py re-run)
+        if _cached_token_mtime is not None and current_mtime != _cached_token_mtime:
+            _cached_creds = None
+            _cached_token_mtime = None
 
-    return creds
+        # Return cached creds if still valid
+        if _cached_creds is not None and _cached_creds.valid:
+            return _cached_creds
+
+        creds = Credentials.from_authorized_user_file(str(token_path), _SCOPES)
+
+        if creds.expired and creds.refresh_token:
+            try:
+                creds.refresh(Request())
+                token_path.write_text(creds.to_json())
+                logger.info("gcal.token_refreshed")
+            except RefreshError as e:
+                raise RuntimeError(
+                    "GCal 토큰이 만료/취소됐습니다. python scripts/setup_gcal.py 재실행 필요."
+                ) from e
+
+        _cached_creds = creds
+        _cached_token_mtime = token_path.stat().st_mtime
+        return creds
 
 
 def _build_service() -> Any:
@@ -281,6 +312,11 @@ def format_events_text(events: list[dict[str, Any]]) -> str:
         project = _detect_project(ev)
         if project:
             line += f" — [[{project}]]"
+
+        if ev.get("attendees"):
+            names = [a for a in ev["attendees"] if a]
+            if names:
+                line += f" (참석: {', '.join(names)})"
 
         lines.append(line)
 
